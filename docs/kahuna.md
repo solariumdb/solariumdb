@@ -8,7 +8,7 @@ things that a Kahuna node stores, and the node does not need the native RocksDB 
 | `--storage solarium` | `SolariumPersistenceBackendProvider` | The key-value and lock data, through `SolariumPersistenceBackend` |
 | `--wal-storage solarium` | `SolariumWalProvider` | The Raft log, through `SolariumWAL` ([Solarium.Kommander](kommander.md)) |
 
-It needs Kahuna 1.16.4 or later.
+It needs Kahuna 1.19.3 or later.
 
 ## Use it
 
@@ -106,6 +106,11 @@ rows go except the current one, which has the revision that the next write conti
 unsynced batches of up to 2,048 rows, and asks for a flush of the kv family when a sweep ends. If a power loss
 drops a batch, the next pass deletes the rows again.
 
+Age retention keeps the newest revision committed before the cutoff, and every newer one. That revision is what
+a read at the cutoff sees, so it goes only when a newer revision is older than the cutoff. The prune deletes the
+oldest rows of a key first. A pass that stops at its delete budget therefore leaves no gap below the
+pruned-history floor that it records.
+
 ## Storage damage
 
 The store implements Kahuna 1.15's storage-damage contract.
@@ -117,7 +122,8 @@ The store implements Kahuna 1.15's storage-damage contract.
   steps down the node's partitions. If the damage is found at open, the node does not start.
 - **Durability floors.** `KeepsDurabilityFloors` is true. A data partition that lacks a floor was not flushed to
   this store. Kahuna answers 0 for it, and Kommander can refuse to replay a compacted suffix onto a store that
-  lost its prefix. A floor row that is not 8 bytes is damage.
+  lost its prefix. A floor row that is not 8 bytes is damage. A restore removes every floor of the backup image
+  (`RemoveAllDurabilityFloors`) in one synced batch, because the restored node starts a new Raft log.
 - **Store identity.** `SupportsStoreIdentity` is true. The identity is a synced row, `\0store_identity`, with the
   node's Raft endpoint, a creation id and a time. Scans do not return it. Kahuna stamps a new or older store at its first open. A
   store that another node stamped fails to open, and an empty store under a log with history is reported as lost
@@ -149,6 +155,9 @@ The store implements Kahuna 1.15's storage-damage contract.
 - **Delete-triggered compaction.** There is no equivalent of `CompactOnDeletionCollector`. On a store that takes
   no other writes, the disk space of deleted keys is not released until writes push the deletes down.
 - **`MultiGet`** reads one column family per call. Batched reads here use the kv family only.
+- **Pruned-history floor after a fail-stop.** `GetPrunedHistoryFloor` reads the floor without a lock, as the
+  RocksDB backend does, but a fail-stopped store throws, as for every other operation. The RocksDB backend
+  answers the floor that it loaded before the fail-stop.
 
 ## Building against Kahuna
 
@@ -168,11 +177,11 @@ both environments.
 | `TestStorageCorruptionNode` | A complete embedded node on damage or a lost store. A single node does not lead when its store's floor is below the log's compaction floor. In a three-node cluster, the follower is rebuilt from the leader's snapshot. |
 | `TestDeletedKeyDiskRelease` | A pruned key is released, and can be written again after a restart. |
 | `TestPruneWriteFailure` | A failed first batch of a sweep changes no row and no floor. The pass after the recovery releases all the keys. |
+| `TestRevisionAgeRetentionBoundary` | Age retention keeps the revision that a read at the cutoff sees, with and without a snapshot hold. A pass that stops at its budget leaves no gap. |
+| `TestRestoredStoreDurabilityFloor` | The removal of every floor, also after a reopen. A node on a restored store keeps its acknowledged writes after a kill. |
 
-Three ported tests are skipped. The two cases of `DeletedKeySpace_GivesItsDiskSpaceBack_WithNoOtherWrites` need
-delete-triggered compaction. `DeleteRecordInsideTheRetentionAge_KeepsItsHistoryRow_UntilTheAgePassesIt` needs age
-retention to count from the commit of the replacing revision. This store and the released RocksDB backend count
-it from the revision's commit.
+One ported test is skipped. Its two cases, `DeletedKeySpace_GivesItsDiskSpaceBack_WithNoOtherWrites`, need
+delete-triggered compaction.
 
 The package was also tested end to end. A Kahuna server loaded the published extension, took writes over REST,
 and read all the keys back after a SIGKILL and a restart.

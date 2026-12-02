@@ -1,8 +1,8 @@
 // Ported from Kommander's RocksDbWAL (https://github.com/kahunakv/kommander, Kommander/WAL/RocksDbWAL.cs at
-// commit 1bee500, and its storage-damage contract at commit e2763bc), MIT License, Copyright (c) 2025 Andres
-// Gutierrez. The key layout, the row encoding, the metadata keys, the commit frontier, the compaction floor, the
-// acknowledged-presence watermark, the fail-stop on corruption and the two ledgers are the same; each RocksDB
-// call is replaced by its Solarium equivalent.
+// commit 1bee500, its storage-damage contract at commit e2763bc, and SerializesSyncedWrites at commit 884f39c,
+// which set 1.15.6), MIT License, Copyright (c) 2025 Andres Gutierrez. The key layout, the row encoding, the
+// metadata keys, the commit frontier, the compaction floor, the acknowledged-presence watermark, the fail-stop on
+// corruption and the two ledgers are the same; each RocksDB call is replaced by its Solarium equivalent.
 
 using System.Buffers;
 using System.Collections.Concurrent;
@@ -301,6 +301,15 @@ public sealed class SolariumWAL : IWAL
 
     /// <summary>Whether every write is synced, as the constructor's <c>syncWrites</c> chose.</summary>
     internal bool SyncWritesEnabled { get; }
+
+    /// <inheritdoc/>
+    /// <remarks>
+    /// Every column family shares the database's one WAL, and the group-commit leader appends and flushes one
+    /// group at a time: a synced write that arrives during a flush waits for it and then shares the next one.
+    /// With <c>syncWrites</c> off no write waits for a flush, so there is nothing to share and the answer is
+    /// false, as with <c>RocksDbWAL</c>.
+    /// </remarks>
+    public bool SerializesSyncedWrites => SyncWritesEnabled;
 
     /// <summary>For tests: the database writes that the last compaction pass made.</summary>
     internal int LastCompactionWriteCount { get; private set; }

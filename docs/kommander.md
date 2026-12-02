@@ -1,6 +1,6 @@
 # Solarium.Kommander
 
-`Solarium.Kommander` is a [Kommander](https://github.com/kahunakv/kommander) write-ahead log on Solarium. `SolariumWAL` implements Kommander's `IWAL`, and you pass it to `RaftManager` in place of `RocksDbWAL`. It targets Kommander 1.13.2 and .NET 10.
+`Solarium.Kommander` is a [Kommander](https://github.com/kahunakv/kommander) write-ahead log on Solarium. `SolariumWAL` implements Kommander's `IWAL`, and you pass it to `RaftManager` in place of `RocksDbWAL`. It targets Kommander 1.16.0 and .NET 10.
 
 ```csharp
 using Kommander;
@@ -24,7 +24,7 @@ With `syncWrites: false`, a write survives a process crash but not a power loss.
 
 ## Compatibility with RocksDbWAL
 
-`SolariumWAL` is a port of Kommander's `RocksDbWAL` (release 1.11.3, with the storage-damage contract of 1.13.1). The rows and keys are the same bytes.
+`SolariumWAL` is a port of Kommander's `RocksDbWAL` (release 1.11.3, with the storage-damage contract of 1.13.1 and `SerializesSyncedWrites` of 1.15.6). The rows and keys are the same bytes.
 
 | Part | Layout |
 | --- | --- |
@@ -57,6 +57,8 @@ The files are Solarium's. A `RocksDbWAL` directory does not open as a `SolariumW
 ## Concurrency
 
 All members are safe to call from any thread. Appends hold a shared lock and overlap, and group commit joins their WAL flushes. Truncations and the snapshot boundary take an exclusive lock, and so do appends that carry a checkpoint.
+
+`SerializesSyncedWrites` is true when `syncWrites` is on, as for `RocksDbWAL`. A synced write that arrives during a flush waits for that flush, and then shares the next one. Kommander's WAL scheduler therefore holds the next synced write until the partitions of the write in progress return. With `syncWrites: false`, the value is false.
 
 A write with commit markers also locks each partition that it commits, in partition order. The lock covers the read of the commit frontier and the write of the new one, which means that the frontier cannot move back. A partition delete takes the same lock. Appends without commit markers do not wait for it.
 

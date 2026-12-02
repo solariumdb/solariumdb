@@ -1,5 +1,6 @@
 using System.Buffers;
 using Kommander.Data;
+using Kommander.WAL;
 using Solarium.Storage;
 using Solarium.Tests;
 using static Solarium.Kommander.Tests.Logs;
@@ -17,6 +18,20 @@ public sealed class SolariumWalTests : IDisposable
 
     /// <summary>Deletes the test's directory.</summary>
     public void Dispose() => _directory.Dispose();
+
+    [Theory]
+    [MemberData(nameof(Environments.Available), MemberType = typeof(Environments))]
+    public void Only_a_wal_that_syncs_its_writes_tells_the_scheduler_that_its_synced_writes_take_turns(string environment)
+    {
+        using EnvironmentScope scope = Environments.Create(environment);
+
+        // Read through the interface: the scheduler sees the interface member, whose default is false.
+        using (IWAL synced = Wals.Open(scope.Environment, _directory.Combine("synced"), syncWrites: true))
+            Assert.True(synced.SerializesSyncedWrites);
+
+        using (IWAL unsynced = Wals.Open(scope.Environment, _directory.Combine("unsynced"), syncWrites: false))
+            Assert.False(unsynced.SerializesSyncedWrites);
+    }
 
     [Theory]
     [MemberData(nameof(Environments.Available), MemberType = typeof(Environments))]

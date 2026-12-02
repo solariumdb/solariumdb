@@ -139,7 +139,7 @@ public sealed class TestDeletedKeyRevisionPrune : IDisposable
         Assert.Equal(1, current.Revision);
     }
 
-    [Fact(Skip = "Age retention counts a revision's age from its own commit, as Kahuna's RocksDB backend does: the value replaced a moment ago is older than the age and goes. This test needs the age to count from the commit of the revision that replaced it.")]
+    [Fact]
     public void DeleteRecordInsideTheRetentionAge_KeepsItsHistoryRow_UntilTheAgePassesIt()
     {
         const string key = "dropped/recent";

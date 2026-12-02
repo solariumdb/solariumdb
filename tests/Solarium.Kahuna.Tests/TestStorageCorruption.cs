@@ -48,6 +48,10 @@ public sealed class TestStorageCorruption : IDisposable
         Assert.Null(backend.GetFailStopReason());
         Assert.Null(backend.GetStoreIdentity());
 
+        // The pruned-history floor is loaded before the damage is found, so its read after the fail-stop cannot
+        // be answered from the loaded copy.
+        Assert.Equal(HLCTimestamp.Zero, backend.GetPrunedHistoryFloor());
+
         StorageCorruptionException thrown = Assert.Throws<StorageCorruptionException>(() => backend.GetKeyValueByRange(Prefix, null, Keys * 2));
         Assert.Contains("fail-stopped", thrown.Message, StringComparison.Ordinal);
         Assert.Contains("bad checksum", thrown.Message, StringComparison.Ordinal);
@@ -359,6 +363,7 @@ public sealed class TestStorageCorruption : IDisposable
         Assert.False(backend.StoreKeyValues([MakeItem("corrupt/after", 1)]));
         Assert.False(backend.StoreLocks([new PersistenceRequestItem("lock/a", Encoding.UTF8.GetBytes("owner"), 1, 0, 1000, 0, 0, 0, 0, 0, 1, 0, (int)LockState.Locked)]));
         Assert.False(backend.StoreDurabilityFloors([(1, 10L)]));
+        Assert.False(backend.RemoveAllDurabilityFloors());
         Assert.False(backend.WriteStoreIdentity(PersistentStoreIdentity.Create("localhost:1")));
     }
 
