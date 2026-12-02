@@ -26,7 +26,7 @@ public sealed class TestPublishedExtension : IDisposable
         string project = Path.Combine(root, "src", "Solarium.Kahuna", "Solarium.Kahuna.csproj");
         string depsFile = Path.Combine(root, "src", "Solarium.Kahuna", "bin", configuration, framework, "Solarium.Kahuna.deps.json");
 
-        Publish(project, configuration, _directory.Path);
+        Publish(project, configuration, framework, _directory.Path);
 
         using JsonDocument deps = JsonDocument.Parse(File.ReadAllText(depsFile));
         Dictionary<string, JsonElement> targets = [];
@@ -79,14 +79,19 @@ public sealed class TestPublishedExtension : IDisposable
     public void No_package_the_server_supplies_is_newer_in_the_extension_than_kahuna_core_asks_for()
     {
         // The restore's assets file keeps each package's dependencies as its package declares them, where the
-        // deps file has only the versions this build resolved.
+        // deps file has only the versions this build resolved. It holds one target for each framework of the
+        // extension, and each resolves its own versions: the one checked is the framework this test runs on.
         DirectoryInfo output = new(AppContext.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+        string framework = output.Name;
         string assetsFile = Path.Combine(RepositoryRoot(output), "src", "Solarium.Kahuna", "obj", "project.assets.json");
 
         using JsonDocument assets = JsonDocument.Parse(File.ReadAllText(assetsFile));
+        Assert.True(assets.RootElement.GetProperty("targets").TryGetProperty(framework, out JsonElement frameworkTargets),
+            $"{assetsFile} has no target for {framework}.");
+
         Dictionary<string, JsonElement> targets = [];
         Dictionary<string, Version> resolved = new(StringComparer.Ordinal);
-        foreach (JsonProperty target in assets.RootElement.GetProperty("targets").EnumerateObject().First().Value.EnumerateObject())
+        foreach (JsonProperty target in frameworkTargets.EnumerateObject())
         {
             if (target.Value.GetProperty("type").GetString() != "package")
                 continue;
@@ -168,17 +173,17 @@ public sealed class TestPublishedExtension : IDisposable
         throw new InvalidOperationException($"No Solarium.slnx above {start.FullName}.");
     }
 
-    // The build this test runs on already built the extension, so publish only lays out the folder. Without
-    // node reuse and build servers: a node that outlives the publish inherits its output pipes and keeps them
-    // open, so reading them to the end would wait for that node.
-    private static void Publish(string project, string configuration, string folder)
+    // The build this test runs on already built the extension, so publish only lays out the folder. The extension
+    // targets several frameworks, and publish takes one. Without node reuse and build servers: a node that outlives
+    // the publish inherits its output pipes and keeps them open, so reading them to the end would wait for that node.
+    private static void Publish(string project, string configuration, string framework, string folder)
     {
         ProcessStartInfo start = new(Environment.GetEnvironmentVariable("DOTNET_HOST_PATH") ?? "dotnet")
         {
             RedirectStandardOutput = true,
             RedirectStandardError = true,
         };
-        foreach (string argument in new[] { "publish", project, "-c", configuration, "--no-build", "--nologo", "-nodeReuse:false", "-p:UseSharedCompilation=false", "-o", folder })
+        foreach (string argument in new[] { "publish", project, "-c", configuration, "-f", framework, "--no-build", "--nologo", "-nodeReuse:false", "-p:UseSharedCompilation=false", "-o", folder })
             start.ArgumentList.Add(argument);
 
         start.Environment["MSBUILDDISABLENODEREUSE"] = "1";

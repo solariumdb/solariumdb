@@ -10,10 +10,11 @@ no native RocksDB library:
 
 ## Use it
 
-Publish the package and load it into the Kahuna server as an extension assembly:
+Publish the package and load it into the Kahuna server as an extension assembly. Give `-f` the framework
+that the server runs on, `net10.0` or `net11.0`:
 
 ```sh
-dotnet publish -c Release -o /opt/kahuna/solarium
+dotnet publish -c Release -f net10.0 -o /opt/kahuna/solarium
 
 kahuna-server --extension-assembly /opt/kahuna/solarium/Solarium.Kahuna.dll \
               --storage solarium --storage-path /var/lib/kahuna/data \

@@ -2,7 +2,7 @@
 
 A write-ahead log for [Kommander](https://github.com/kahunakv/kommander), the Raft library, on Solarium: an embedded key-value store for .NET, written in C#, whose API and semantics follow RocksDB's. `SolariumWAL` implements Kommander's `IWAL`, so a node passes it to `RaftManager` where it passes `RocksDbWAL`, with no change to Kommander and no native library to ship.
 
-It targets Kommander 1.16.0 and .NET 10. The on-disk format may still change before version 1.0.
+It targets Kommander 1.16.0 on .NET 10 and .NET 11. The on-disk format may still change before version 1.0.
 
 ## Use
 

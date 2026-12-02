@@ -6,6 +6,7 @@ When it cannot, the environment theories run on the default environment alone an
 green. So on Linux this check requires every theory case on "default" to have an "io_uring" twin.
 
 Usage: test-summary.py <results directory>
+The heading names the results directory, which CI names after the target framework of the run.
 Writes a Markdown summary to $GITHUB_STEP_SUMMARY when it is set, and to standard output.
 """
 
@@ -41,7 +42,7 @@ def main() -> int:
     missing = sorted(default - io_uring)
 
     lines = [
-        "## Tests",
+        f"## Tests ({Path(sys.argv[1]).name})",
         "",
         "| Total | Passed | Failed | Skipped |",
         "| ---: | ---: | ---: | ---: |",

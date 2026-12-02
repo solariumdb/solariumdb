@@ -1,6 +1,6 @@
 # Solarium.Kommander
 
-`Solarium.Kommander` is a [Kommander](https://github.com/kahunakv/kommander) write-ahead log on Solarium. `SolariumWAL` implements Kommander's `IWAL`, and you pass it to `RaftManager` in place of `RocksDbWAL`. It targets Kommander 1.16.0 and .NET 10.
+`Solarium.Kommander` is a [Kommander](https://github.com/kahunakv/kommander) write-ahead log on Solarium. `SolariumWAL` implements Kommander's `IWAL`, and you pass it to `RaftManager` in place of `RocksDbWAL`. It targets Kommander 1.16.0 on .NET 10 and .NET 11.
 
 ```csharp
 using Kommander;

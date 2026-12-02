@@ -1,9 +1,36 @@
 <Project>
+  <!--
+    The frameworks. The libraries under src/ ship one assembly for each framework in their
+    TargetFrameworks, which src/Directory.Build.props sets before it imports this file. Every other
+    project (the tests, the crash worker, the benchmarks) builds for the one framework in
+    SolariumTestFramework: net10.0 by default. -p:SolariumTestFramework=net11.0, or an environment
+    variable of the same name, builds and runs them on net11.0 against the net11.0 assemblies of the
+    libraries. They stay single-target because a multi-target dotnet test runs the frameworks in
+    parallel, which doubles the memory and the load of a test run.
+  -->
   <PropertyGroup>
-    <TargetFramework>net10.0</TargetFramework>
+    <SolariumTestFramework Condition="'$(SolariumTestFramework)' == ''">net10.0</SolariumTestFramework>
+    <TargetFramework Condition="'$(TargetFrameworks)' == ''">$(SolariumTestFramework)</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+  </PropertyGroup>
+
+  <!-- True for net11.0 and any later target. False in the outer build of a multi-target project,
+       which compiles nothing. -->
+  <PropertyGroup>
+    <SolariumNet11OrLater>false</SolariumNet11OrLater>
+    <SolariumNet11OrLater Condition="'$(TargetFramework)' != ''">$([MSBuild]::IsTargetFrameworkCompatible('$(TargetFramework)', 'net11.0'))</SolariumNet11OrLater>
+  </PropertyGroup>
+
+  <!--
+    Runtime async: from .NET 11 the compiler can emit async methods for the runtime to suspend and
+    resume, and not as compiler-generated state machines. The .NET 11 SDK does not turn it on by
+    default, so this sets it for net11.0 and any later target, in every project. The engine's API is
+    synchronous, so today it changes the async code of the tests only.
+  -->
+  <PropertyGroup Condition="'$(SolariumNet11OrLater)' == 'true'">
+    <Features>$(Features);runtime-async=on</Features>
   </PropertyGroup>
 
   <!-- Package metadata shared by every packable project; a project opts in with IsPackable. -->

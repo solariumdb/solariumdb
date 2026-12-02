@@ -2,7 +2,7 @@
 
 An embedded key-value store for .NET, written in managed code, whose API and semantics follow RocksDB's: a
 database in one directory, column families, atomic write batches across them, range deletes, ordered iterators,
-flushes and compaction. It needs no native library and runs on every platform .NET 10 runs on.
+flushes and compaction. It needs no native library and runs on every platform .NET 10 and .NET 11 run on.
 
 ## Use it
 

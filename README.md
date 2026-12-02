@@ -8,7 +8,7 @@ It is built as the log store of [Kommander](https://github.com/kahunakv/kommande
 
 | Package | What it is |
 | --- | --- |
-| `SolariumDb` | The store, for all platforms that .NET 10 supports. Memtables and cached data blocks are native memory, outside the GC heap. |
+| `SolariumDb` | The store, for all platforms that .NET 10 and .NET 11 support. Memtables and cached data blocks are native memory, outside the GC heap. |
 | `SolariumDb.IoUring` | A storage environment for Linux 6.1 or later that writes files through io_uring, on the [ioxide](https://github.com/MDA2AV/ioxide) runtime. |
 | `SolariumDb.Kommander` | `SolariumWAL`, a Kommander `IWAL` with the on-disk layout of Kommander's `RocksDbWAL`. |
 | `SolariumDb.Kahuna` | A Kahuna storage engine: the persistence backend and the Raft WAL. A Kahuna server loads it with `--extension-assembly`. |
@@ -96,7 +96,7 @@ dotnet build
 dotnet test
 ```
 
-The SDK is pinned in `global.json` (.NET 10). On Linux with io_uring, the storage tests use both environments. For other platforms, see [docs/testing.md](docs/testing.md).
+The SDK is pinned in `global.json` (.NET 11). The packages target `net10.0` and `net11.0`. The tests run on `net10.0`, and `dotnet test -p:SolariumTestFramework=net11.0` runs them on `net11.0`. On Linux with io_uring, the storage tests use both environments. For other platforms, see [docs/testing.md](docs/testing.md).
 
 ## License
 

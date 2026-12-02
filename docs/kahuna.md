@@ -12,10 +12,11 @@ It needs Kahuna 1.19.3 or later.
 
 ## Use it
 
-Publish the package, then point the Kahuna server at the published assembly.
+Publish the package, then point the Kahuna server at the published assembly. The package targets `net10.0` and
+`net11.0`. Give `-f` the framework that the Kahuna server runs on.
 
 ```sh
-dotnet publish src/Solarium.Kahuna -c Release -o /opt/kahuna/solarium
+dotnet publish src/Solarium.Kahuna -c Release -f net10.0 -o /opt/kahuna/solarium
 
 kahuna-server --extension-assembly /opt/kahuna/solarium/Solarium.Kahuna.dll \
               --storage solarium --storage-path /var/lib/kahuna/data \

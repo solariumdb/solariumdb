@@ -1,0 +1,12 @@
+<Project>
+  <!--
+    The libraries that the packages ship. Each package holds one assembly for each framework here.
+    This file sets TargetFrameworks before it imports the repository's Directory.Build.props, which
+    sets a single TargetFramework only for a project that has no TargetFrameworks.
+  -->
+  <PropertyGroup>
+    <TargetFrameworks>net10.0;net11.0</TargetFrameworks>
+  </PropertyGroup>
+
+  <Import Project="$([MSBuild]::GetPathOfFileAbove('Directory.Build.props', '$(MSBuildThisFileDirectory)../'))" />
+</Project>

@@ -16,7 +16,14 @@
 
   <ItemGroup>
     <PackageReference Include="K4os.Compression.LZ4" Version="1.3.8" />
-    <PackageReference Include="System.IO.Hashing" Version="10.0.14" />
+  </ItemGroup>
+
+  <!-- Each framework takes the System.IO.Hashing that Kommander and Kahuna.Core take for it. A Kahuna
+       server gives an extension the server's copy of a package, so the extension must not need a newer
+       one (TestPublishedExtension checks this for each framework). -->
+  <ItemGroup>
+    <PackageReference Include="System.IO.Hashing" Version="10.0.14" Condition="'$(SolariumNet11OrLater)' != 'true'" />
+    <PackageReference Include="System.IO.Hashing" Version="11.0.0" Condition="'$(SolariumNet11OrLater)' == 'true'" />
   </ItemGroup>
 
   <ItemGroup>

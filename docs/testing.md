@@ -13,7 +13,20 @@ docker run --rm --security-opt seccomp=unconfined --ulimit memlock=-1 solarium-t
 
 Docker needs both flags. The default seccomp profile blocks io_uring, and each ring counts against the locked-memory limit.
 
-CI (`.github/workflows/ci.yml`) uses Linux. It fails when a test ran on the default environment but did not run on io_uring. The `Windows` workflow (`.github/workflows/windows.yml`) is started by hand. Windows matters because it enforces file share modes and has no directory fsync.
+## Frameworks
+
+The packages target `net10.0` and `net11.0`. The tests, the crash worker and the benchmarks build for one framework, `net10.0` by default. A multi-target `dotnet test` would run both frameworks in parallel. To run the tests on `net11.0`:
+
+```sh
+dotnet test -p:SolariumTestFramework=net11.0
+docker build --build-arg SolariumTestFramework=net11.0 -t solarium-test-net11 .
+```
+
+The `net11.0` builds compile with runtime async: the runtime suspends and resumes async methods, and the compiler makes no state machines for them. The engine's API is synchronous, so this changes only the async code of the tests.
+
+## CI
+
+CI (`.github/workflows/ci.yml`) uses Linux and runs the suite on both frameworks. It fails when a test ran on the default environment but did not run on io_uring, on either framework. The `Windows` workflow (`.github/workflows/windows.yml`) is started by hand. Windows matters because it enforces file share modes and has no directory fsync.
 
 ## Crash tests
 

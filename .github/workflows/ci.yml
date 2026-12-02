@@ -8,14 +8,18 @@ jobs:
   test:
     # Linux, so the io_uring storage environment runs next to the default one.
     runs-on: ubuntu-latest
-    # The suite takes about a minute; a hang must not hold the runner for six hours.
+    # The suite runs once for each framework, in a few minutes each; a hang must not hold the runner for six hours.
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
 
+      # global.json takes the .NET 11 SDK, which builds the libraries for net10.0 and net11.0. The tests run on
+      # both frameworks, so the .NET 10 runtime must be there too.
       - uses: actions/setup-dotnet@v5
         with:
-          dotnet-version: 10.0.x
+          dotnet-version: |
+            10.0.x
+            11.0.x
 
       - name: Show the kernel
         run: |
@@ -29,7 +33,7 @@ jobs:
         # A test that hangs is stopped after 5 minutes: the log names it, and a mini dump keeps the stacks of the
         # threads, which show a blocked call of the engine. The dump has no heap, so it does not show an async method
         # that waits without a thread; a full dump does, at gigabytes for each process.
-        run: dotnet test -c Release --no-build --logger trx --results-directory TestResults --blame-hang-timeout 5m --blame-hang-dump-type mini
+        run: dotnet test -c Release --no-build --logger trx --results-directory TestResults/net10.0 --blame-hang-timeout 5m --blame-hang-dump-type mini
 
       # The packages are built on every run and kept as an artifact; publishing them is a manual step.
       - name: Pack
@@ -40,10 +44,24 @@ jobs:
           name: packages
           path: packages/*.nupkg
 
-      # Fails the job when io_uring did not run: without it the suite is still green.
+      # The same suite on net11.0, against the net11.0 assemblies of the packages, with runtime async. After the
+      # pack: this build restores the test projects for net11.0.
+      - name: Build (net11.0 tests)
+        run: dotnet build -c Release -p:SolariumTestFramework=net11.0
+
+      - name: Test (net11.0)
+        run: dotnet test -c Release --no-build -p:SolariumTestFramework=net11.0 --logger trx --results-directory TestResults/net11.0 --blame-hang-timeout 5m --blame-hang-dump-type mini
+
+      # Fails the job when io_uring did not run: without it the suite is still green. One summary for each framework,
+      # so a framework on which io_uring did not run cannot hide behind the other.
       - name: Summarize
         if: ${{ !cancelled() }}
-        run: python3 .github/scripts/test-summary.py TestResults
+        run: |
+          status=0
+          for framework in net10.0 net11.0; do
+            python3 .github/scripts/test-summary.py "TestResults/$framework" || status=1
+          done
+          exit $status
 
       # What a failed run leaves: the results, the sequence of the tests of a stopped run, and the dumps of a hang.
       # Anyone can download the artifacts of a public repository, and a dump holds the environment of the test
