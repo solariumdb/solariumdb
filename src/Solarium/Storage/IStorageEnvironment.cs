@@ -28,6 +28,7 @@ public interface IStorageEnvironment
     /// <see cref="IStorageFile.Read"/> of their files. Returns when every read is done.
     /// </summary>
     /// <exception cref="IOException">A read failed; the other requests may or may not have been read.</exception>
+    /// <exception cref="ObjectDisposedException">A file of the batch was disposed before its read.</exception>
     void MultiRead(Span<ReadRequest> requests)
     {
         foreach (ref ReadRequest request in requests)

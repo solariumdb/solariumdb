@@ -16,6 +16,12 @@ namespace Solarium.IoUring;
 /// if part of it ran. A synchronous retry cannot be cancelled the
 /// same way, and it does not depend on the reactor. <see cref="IoUringStorageEnvironment.CanceledOperations"/>
 /// counts them.
+/// <para>Every call holds the descriptor from its start until its last system call or ring completion, as a
+/// <c>SafeFileHandle</c> does for the default environment: a <see cref="Dispose"/> on another thread closes the
+/// descriptor only when the last call is done, and a call that starts after it throws
+/// <see cref="ObjectDisposedException"/>. A database's close disposes its tables under reads in flight, and a
+/// descriptor closed under such a read fails it with EBADF, or lets it read the file that the system gave the
+/// number to next.</para>
 /// </remarks>
 internal sealed unsafe partial class IoUringStorageFile : IStorageFile
 {
@@ -31,15 +37,16 @@ internal sealed unsafe partial class IoUringStorageFile : IStorageFile
     private const uint SyncFileRangeWrite = 2;
 
     private readonly IRingHost _ring;
-    private readonly int _fd;
+    private readonly FileDescriptor _handle;   // owns _fd: closes it at Dispose, once no call holds it
+    private readonly int _fd;                  // used only between Enter and Leave
     private readonly Action _canceled;
     private volatile bool _noWaitRefused;   // the file system does not support RWF_NOWAIT
     private volatile bool _pageCacheFirst = true;
-    private int _disposed;
 
     private IoUringStorageFile(IRingHost ring, int fd, Action canceled)
     {
         _ring = ring;
+        _handle = new FileDescriptor(fd);
         _fd = fd;
         _canceled = canceled;
     }
@@ -56,7 +63,18 @@ internal sealed unsafe partial class IoUringStorageFile : IStorageFile
     }
 
     /// <inheritdoc />
-    public long GetLength() => Native.FileLength(_fd);
+    public long GetLength()
+    {
+        Enter();
+        try
+        {
+            return Native.FileLength(_fd);
+        }
+        finally
+        {
+            Leave();
+        }
+    }
 
     /// <summary>
     /// True, the default, while a batch read (<see cref="MultiRead"/>) first tries the page cache on the calling
@@ -75,10 +93,18 @@ internal sealed unsafe partial class IoUringStorageFile : IStorageFile
     /// </summary>
     public int Read(Span<byte> buffer, long offset)
     {
-        fixed (byte* pointer = buffer)
+        Enter();
+        try
         {
-            int result = Synchronously(write: false, pointer, buffer.Length, offset);
-            return result >= 0 ? result : throw Errno("read", -result);
+            fixed (byte* pointer = buffer)
+            {
+                int result = Synchronously(write: false, pointer, buffer.Length, offset);
+                return result >= 0 ? result : throw Errno("read", -result);
+            }
+        }
+        finally
+        {
+            Leave();
         }
     }
 
@@ -90,72 +116,112 @@ internal sealed unsafe partial class IoUringStorageFile : IStorageFile
     /// pread. A request on a file of another environment is read through its own <see cref="IStorageFile.Read"/>.
     /// </summary>
     /// <exception cref="IOException">A read failed; every read that went to the ring has completed.</exception>
+    /// <exception cref="ObjectDisposedException">A file of the batch was disposed before its read started.</exception>
     public static void MultiRead(Span<ReadRequest> requests)
     {
         ReadBatch batch = ReadBatch.ForThisThread(requests.Length);
         try
         {
-            for (int i = 0; i < requests.Length; i++)
+            try
             {
-                ref ReadRequest request = ref requests[i];
-                if (request.File is not IoUringStorageFile file)
+                for (int i = 0; i < requests.Length; i++)
                 {
-                    request.BytesRead = ReadFully(request.File, request.Buffer.Span, request.Offset);
-                    continue;
-                }
+                    ref ReadRequest request = ref requests[i];
+                    if (request.File is not IoUringStorageFile file)
+                    {
+                        request.BytesRead = ReadFully(request.File, request.Buffer.Span, request.Offset);
+                        continue;
+                    }
 
-                // What the page cache holds on this thread, and the rest from the ring.
-                int cached = file.ReadCached(request.Buffer.Span, request.Offset, out bool finished);
-                if (finished)
-                    request.BytesRead = cached;
-                else
-                    batch.Submit(file, i, request.Buffer, cached, request.Offset);
+                    // What the page cache holds on this thread, and the rest from the ring. A read that goes to the
+                    // ring gives its hold on the descriptor to its slot, which keeps it until the read is finished.
+                    file.Enter();
+                    bool submitted = false;
+                    try
+                    {
+                        int cached = file.ReadCached(request.Buffer.Span, request.Offset, out bool finished);
+                        if (finished)
+                            request.BytesRead = cached;
+                        else
+                        {
+                            batch.Submit(file, i, request.Buffer, cached, request.Offset);
+                            submitted = true;
+                        }
+                    }
+                    finally
+                    {
+                        if (!submitted)
+                            file.Leave();
+                    }
+                }
+            }
+            finally
+            {
+                // Every read the ring holds must complete before its buffer is unpinned, even when a read above threw.
+                batch.WaitAll();
+            }
+
+            for (int s = 0; s < batch.Count; s++)
+            {
+                ReadSlot slot = batch.Slots[s];
+                ref ReadRequest request = ref requests[slot.Request];
+                request.BytesRead = slot.File.FinishRead(request.Buffer.Span, request.Offset, slot.Done, slot.Result);
             }
         }
         finally
         {
-            // Every read the ring holds must complete before its buffer is unpinned, even when a read above threw.
-            batch.WaitAll();
-        }
-
-        for (int s = 0; s < batch.Count; s++)
-        {
-            ReadSlot slot = batch.Slots[s];
-            ref ReadRequest request = ref requests[slot.Request];
-            request.BytesRead = slot.File.FinishRead(request.Buffer.Span, request.Offset, slot.Done, slot.Result);
+            // After FinishRead, which reads the rest of a short or cancelled read with pread.
+            batch.LeaveFiles();
         }
     }
 
     /// <inheritdoc />
     public void Write(ReadOnlySpan<byte> buffer, long offset)
     {
-        fixed (byte* pointer = buffer)
+        // Held until the ring completes the last write: the reactor submits each one later, on its own thread.
+        Enter();
+        try
         {
-            int written = 0;
-            while (written < buffer.Length)
+            fixed (byte* pointer = buffer)
             {
-                BlockingCompletion op = BlockingCompletion.ForThisThread();
-                _ring.SubmitWrite(_fd, (nint)(pointer + written), buffer.Length - written, offset + written, op);
-                int result = op.Wait();
-                if (result == -ECANCELED)
+                int written = 0;
+                while (written < buffer.Length)
                 {
-                    _canceled();
-                    result = Synchronously(write: true, pointer + written, buffer.Length - written, offset + written);
+                    BlockingCompletion op = BlockingCompletion.ForThisThread();
+                    _ring.SubmitWrite(_fd, (nint)(pointer + written), buffer.Length - written, offset + written, op);
+                    int result = op.Wait();
+                    if (result == -ECANCELED)
+                    {
+                        _canceled();
+                        result = Synchronously(write: true, pointer + written, buffer.Length - written, offset + written);
+                    }
+
+                    if (result <= 0)
+                        throw result == 0 ? new IOException("write wrote 0 bytes") : Errno("write", -result);
+
+                    written += result;
                 }
-
-                if (result <= 0)
-                    throw result == 0 ? new IOException("write wrote 0 bytes") : Errno("write", -result);
-
-                written += result;
             }
+        }
+        finally
+        {
+            Leave();
         }
     }
 
     /// <summary>Calls fdatasync on the calling thread, because the reactor has no fsync operation.</summary>
     public void Flush()
     {
-        if (fdatasync(_fd) != 0)
-            throw Errno("fdatasync", Marshal.GetLastPInvokeError());
+        Enter();
+        try
+        {
+            if (fdatasync(_fd) != 0)
+                throw Errno("fdatasync", Marshal.GetLastPInvokeError());
+        }
+        finally
+        {
+            Leave();
+        }
     }
 
     /// <summary>
@@ -164,23 +230,50 @@ internal sealed unsafe partial class IoUringStorageFile : IStorageFile
     /// </summary>
     public void SyncRange(long offset, long length)
     {
-        if (sync_file_range(_fd, offset, length, SyncFileRangeWrite) != 0)
-            throw Errno("sync_file_range", Marshal.GetLastPInvokeError());
+        Enter();
+        try
+        {
+            if (sync_file_range(_fd, offset, length, SyncFileRangeWrite) != 0)
+                throw Errno("sync_file_range", Marshal.GetLastPInvokeError());
+        }
+        finally
+        {
+            Leave();
+        }
     }
 
     /// <inheritdoc />
     public void SetLength(long length)
     {
-        if (ftruncate(_fd, length) != 0)
-            throw Errno("ftruncate", Marshal.GetLastPInvokeError());
+        Enter();
+        try
+        {
+            if (ftruncate(_fd, length) != 0)
+                throw Errno("ftruncate", Marshal.GetLastPInvokeError());
+        }
+        finally
+        {
+            Leave();
+        }
     }
 
-    /// <summary>Closes the file descriptor. Safe to call more than once.</summary>
-    public void Dispose()
+    /// <summary>
+    /// Closes the file descriptor now, or when the last call that holds it is done; a call that starts after this
+    /// throws <see cref="ObjectDisposedException"/>. Safe to call more than once, and from any thread.
+    /// </summary>
+    public void Dispose() => _handle.Dispose();
+
+    // Holds the descriptor open for a call, until the call's Leave. The hold is a count on the handle, so calls on
+    // many threads hold it at once; Dispose closes the descriptor when the count falls to 0.
+    private void Enter()
     {
-        if (Interlocked.Exchange(ref _disposed, 1) == 0)
-            Native.close(_fd);
+        bool entered = false;
+        _handle.DangerousAddRef(ref entered);
+        if (!entered)
+            throw new ObjectDisposedException(nameof(IoUringStorageFile));
     }
+
+    private void Leave() => _handle.DangerousRelease();
 
     // The bytes the page cache holds from offset on, read on this thread by preadv2 with RWF_NOWAIT, which fails
     // with EAGAIN rather than wait for the drive. finished is true when nothing is left to read: the buffer is full or
@@ -436,6 +529,28 @@ internal sealed unsafe partial class IoUringStorageFile : IStorageFile
             for (int s = 0; s < Count; s++)
                 _slots[s].Release();
         }
+
+        // Ends the hold on the descriptor that each read in the ring took, once nothing reads its file any more.
+        public void LeaveFiles()
+        {
+            for (int s = 0; s < Count; s++)
+                _slots[s].File.Leave();
+        }
+    }
+
+    // The descriptor's owner: SafeHandle counts the calls that hold it, refuses a new one with
+    // ObjectDisposedException once it is disposed, and closes the descriptor when it is disposed and its count is 0.
+    private sealed class FileDescriptor : SafeHandle
+    {
+        public FileDescriptor(int fd)
+            : base(-1, ownsHandle: true)
+        {
+            SetHandle(fd);
+        }
+
+        public override bool IsInvalid => handle == -1;
+
+        protected override bool ReleaseHandle() => Native.close((int)handle) == 0;
     }
 
     // Completed on the reactor thread; waited for on the caller's. A thread has at most one operation in

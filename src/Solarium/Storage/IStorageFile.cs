@@ -4,6 +4,13 @@ namespace Solarium.Storage;
 /// A file with positional I/O only: there is no file position, every call names its offset.
 /// Calls are synchronous and safe from any thread.
 /// </summary>
+/// <remarks>
+/// <see cref="IDisposable.Dispose"/> is safe from any thread too, while other calls run: a database's close disposes
+/// its tables under the reads in flight. A call that <c>Dispose</c> races completes on the open file or throws
+/// <see cref="ObjectDisposedException"/>, and a call that starts after it and reaches the file throws
+/// <see cref="ObjectDisposedException"/>. The handle closes only once no call uses it, as a <c>SafeFileHandle</c>
+/// does, so no call reaches the file that the system gives the handle's number to next.
+/// </remarks>
 public interface IStorageFile : IDisposable
 {
     /// <summary>The current size in bytes, read from the OS.</summary>

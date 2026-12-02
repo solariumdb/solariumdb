@@ -223,4 +223,39 @@ public sealed class StorageEnvironmentTests
             }
         });
     }
+
+    // A database's close disposes its tables under reads in flight, and a read that starts after must fail as one
+    // on a closed file. On Linux the next file opened takes the lowest free descriptor, the one the dispose freed: a
+    // file that kept its number after closing it would read and write that file.
+    [Theory]
+    [MemberData(nameof(Environments.Available), MemberType = typeof(Environments))]
+    public void A_disposed_file_refuses_every_call_and_never_reaches_the_file_opened_after_it(string environment)
+    {
+        using EnvironmentScope scope = Environments.Create(environment);
+        using TempDirectory directory = new();
+        IStorageFile disposed = scope.Environment.OpenFile(directory.Combine("disposed.dat"));
+        disposed.Write(B("gone"), 0);
+        disposed.Dispose();
+        disposed.Dispose();
+
+        using IStorageFile next = scope.Environment.OpenFile(directory.Combine("next.dat"));
+        next.Write(B("next"), 0);
+
+        byte[] buffer = new byte[4];
+        ReadRequest[] requests = [new ReadRequest(disposed, buffer, 0)];
+        Assert.Throws<ObjectDisposedException>(() => disposed.Read(buffer, 0));
+        Assert.Throws<ObjectDisposedException>(() => scope.Environment.MultiRead(requests));
+        Assert.Throws<ObjectDisposedException>(() => disposed.Write(B("lost"), 0));
+        Assert.Throws<ObjectDisposedException>(() => disposed.SetLength(0));
+        Assert.Throws<ObjectDisposedException>(() => disposed.GetLength());
+        Assert.Throws<ObjectDisposedException>(() => disposed.Flush());
+
+        // A range sync does nothing on macOS and Windows; where it runs, it refuses too.
+        Exception? sync = Record.Exception(() => disposed.SyncRange(0, 4));
+        Assert.True(sync is null or ObjectDisposedException, $"SyncRange threw {sync}");
+
+        Assert.Equal(4, next.GetLength());
+        Assert.Equal(4, next.Read(buffer, 0));
+        Assert.Equal("next", S(buffer));
+    }
 }

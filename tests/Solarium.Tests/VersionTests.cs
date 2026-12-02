@@ -167,6 +167,29 @@ public sealed class VersionTests : IDisposable
         second.Dispose();
     }
 
+    // The close disposes the tables of an iterator left open, which keeps only its memtables. Its next read of a table
+    // fails as a read of a closed file, in every environment, even when a file opened after the close took the table
+    // file's descriptor number.
+    [Theory]
+    [MemberData(nameof(Environments.Available), MemberType = typeof(Environments))]
+    public void An_iterator_left_open_across_the_close_refuses_to_read_its_closed_tables(string environment)
+    {
+        using EnvironmentScope scope = Environments.Create(environment);
+        SolariumDb db = SolariumDb.Open(DbPath, scope.Options());
+        for (int i = 0; i < 100; i++)
+            db.Put(B($"k{i:D3}"), B($"v{i}"));
+
+        db.Flush();
+        Iterator iterator = db.NewIterator();
+        db.Dispose();
+
+        using IStorageFile other = scope.Environment.OpenFile(_directory.Combine("other.dat"));
+        other.Write(new byte[64 * 1024], 0);
+
+        Assert.Throws<ObjectDisposedException>(() => iterator.SeekToFirst());
+        iterator.Dispose();
+    }
+
     [Theory]
     [MemberData(nameof(Environments.Available), MemberType = typeof(Environments))]
     public void A_sorted_level_returns_what_its_files_return_as_separate_sources(string environment)

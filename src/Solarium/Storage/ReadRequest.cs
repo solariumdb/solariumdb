@@ -4,7 +4,8 @@ namespace Solarium.Storage;
 /// One read of a <see cref="IStorageEnvironment.MultiRead"/> batch: fill <see cref="Buffer"/> from
 /// <see cref="File"/> at <see cref="Offset"/>. The environment sets <see cref="BytesRead"/>.
 /// </summary>
-/// <param name="file">The file to read; it must stay open until the batch returns.</param>
+/// <param name="file">The file to read. If it is disposed during the batch, its read completes or throws
+/// <see cref="ObjectDisposedException"/>, as <see cref="IStorageFile"/> requires.</param>
 /// <param name="buffer">Where the bytes go; the caller must not touch it until the batch returns.</param>
 /// <param name="offset">The file offset of the first byte.</param>
 public struct ReadRequest(IStorageFile file, Memory<byte> buffer, long offset)
