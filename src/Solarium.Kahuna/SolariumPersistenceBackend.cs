@@ -2449,28 +2449,35 @@ internal sealed class SolariumPersistenceBackend : IPersistenceBackend, IDisposa
             if (value is null)
                 return null;
 
-            RocksDbLockMessage message = UnserializeLockMessageThreadCached(value);
-
-            byte[]? owner;
-
-            if (MemoryMarshal.TryGetArray(message.Owner.Memory, out ArraySegment<byte> segment))
-                owner = segment.Array;
-            else
-                owner = message.Owner.ToByteArray();
-
-            return new(
-                owner,
-                message.FencingToken,
-                new(message.ExpiresNode, message.ExpiresPhysical, message.ExpiresCounter),
-                new(message.LastUsedNode, message.LastUsedPhysical, message.LastUsedCounter),
-                new(message.LastModifiedNode, message.LastModifiedPhysical, message.LastModifiedCounter),
-                (LockState)message.State);
+            return DecodeLockRow(UnserializeLockMessageThreadCached(value));
         }
         finally
         {
             if (rented is not null)
                 ArrayPool<byte>.Shared.Return(rented);
         }
+    }
+
+    /// <summary>
+    /// Copies a parsed lock row into a <see cref="LockRow"/>. The owner bytes are the parse's own copy, so the
+    /// row stays valid after the next parse into the same message.
+    /// </summary>
+    private static LockRow DecodeLockRow(RocksDbLockMessage message)
+    {
+        byte[]? owner;
+
+        if (MemoryMarshal.TryGetArray(message.Owner.Memory, out ArraySegment<byte> segment))
+            owner = segment.Array;
+        else
+            owner = message.Owner.ToByteArray();
+
+        return new(
+            owner,
+            message.FencingToken,
+            new(message.ExpiresNode, message.ExpiresPhysical, message.ExpiresCounter),
+            new(message.LastUsedNode, message.LastUsedPhysical, message.LastUsedCounter),
+            new(message.LastModifiedNode, message.LastModifiedPhysical, message.LastModifiedCounter),
+            (LockState)message.State);
     }
 
     /// <summary>
@@ -3002,6 +3009,9 @@ internal sealed class SolariumPersistenceBackend : IPersistenceBackend, IDisposa
 
             int nonCurrentRun = 0;
 
+            string? lastAdded = null;
+            bool outOfKeyOrder = false;
+
             while (iterator.Valid() && result.Count < KeyValueScanLimits.MaxPrefixScanResults)
             {
                 // Key() returns a span over the iterator's current key — no byte[] copy.
@@ -3034,8 +3044,23 @@ internal sealed class SolariumPersistenceBackend : IPersistenceBackend, IDisposa
 
                 result.Add((keyWithoutMarker, DecodeReadOnlyKeyValue(message)));
 
+                if (lastAdded is not null && CompareKeys(lastAdded, keyWithoutMarker) > 0)
+                    outOfKeyOrder = true;
+
+                lastAdded = keyWithoutMarker;
+
                 iterator.Next();
             }
+
+            // The page is the first MaxPrefixScanResults keys of the prefix in key order. See "Key order over the
+            // row order".
+            if (outOfKeyOrder)
+                SortInKeyOrder(result);
+
+            if (result.Count >= KeyValueScanLimits.MaxPrefixScanResults && lastAdded is not null)
+                AddHeadsPassedAfterLastHead(
+                    columnFamilyKeys, KeyValueHeadReader, lastAdded, prefixBytes, lowerInclusive: true, prefixBytes.Length,
+                    useTildeRegistry: true, result, KeyValueScanLimits.MaxPrefixScanResults);
 
             return result;
         }
@@ -3087,6 +3112,10 @@ internal sealed class SolariumPersistenceBackend : IPersistenceBackend, IDisposa
         long rowsExamined = 0;
         bool aborted = false;
 
+        // The heads the walk passed in row order when it stopped at the result cap. See "Key order over the row
+        // order".
+        List<(string, ReadOnlyKeyValueEntry)>? passedHeads = null;
+
         try
         {
             prefixBytes = prefixBytes[..prefixLen];
@@ -3132,7 +3161,13 @@ internal sealed class SolariumPersistenceBackend : IPersistenceBackend, IDisposa
                     // Result cap: the non-snapshot prefix scan returns the first
                     // MaxPrefixScanResults heads in key order and truncates the rest; mirror that.
                     if (++currentRowsSeen >= KeyValueScanLimits.MaxPrefixScanResults)
+                    {
+                        passedHeads = [];
+                        AddHeadsPassedAfterLastHead(
+                            columnFamilyKeys, KeyValueHeadReader, lastLogicalKey, prefixBytes, lowerInclusive: true,
+                            prefixBytes.Length, useTildeRegistry: true, passedHeads, int.MaxValue);
                         break;
+                    }
 
                     iterator.Next();
                     continue;
@@ -3199,7 +3234,7 @@ internal sealed class SolariumPersistenceBackend : IPersistenceBackend, IDisposa
                 ArrayPool<byte>.Shared.Return(rented);
         }
 
-        List<(string, ReadOnlyKeyValueEntry, ReadOnlyKeyValueEntry?)> result = new(accumulators.Count);
+        List<(string, ReadOnlyKeyValueEntry, ReadOnlyKeyValueEntry?)> result = new(accumulators.Count + (passedHeads?.Count ?? 0));
 
         foreach ((string key, PrefixAsOfAccumulator accumulator) in accumulators)
         {
@@ -3212,7 +3247,32 @@ internal sealed class SolariumPersistenceBackend : IPersistenceBackend, IDisposa
             result.Add((key, accumulator.Current, ResolveSnapshot(accumulator, readTimestamp)));
         }
 
-        result.Sort(static (a, b) => string.CompareOrdinal(a.Item1, b.Item1));
+        // A head the walk passed has none of its rows in the accumulators, so its as-of image is read on its own.
+        if (passedHeads is not null)
+        {
+            KeyValueScanTally discarded = default;
+
+            foreach ((string key, ReadOnlyKeyValueEntry current) in passedHeads)
+            {
+                if (accumulators.TryGetValue(key, out PrefixAsOfAccumulator? visited) && visited.Current is not null)
+                    continue;
+
+                ReadOnlyKeyValueEntry? snapshot = current;
+                if (current.LastModified.CompareTo(readTimestamp) > 0)
+                {
+                    snapshot = GetKeyValueRevisionAtOrBeforeFenced(key, current.Revision - 1, readTimestamp, ref discarded);
+                    if (snapshot is not null && snapshot.State is KeyValueState.Undefined)
+                        snapshot = null;
+                }
+
+                result.Add((key, current, snapshot));
+            }
+        }
+
+        result.Sort(static (a, b) => CompareKeys(a.Item1, b.Item1));
+
+        if (result.Count > KeyValueScanLimits.MaxPrefixScanResults)
+            result.RemoveRange(KeyValueScanLimits.MaxPrefixScanResults, result.Count - KeyValueScanLimits.MaxPrefixScanResults);
 
         PersistenceBackendMetrics.RecordSnapshotPrefixScan(rowsExamined, result.Count, aborted);
 
@@ -3411,6 +3471,11 @@ internal sealed class SolariumPersistenceBackend : IPersistenceBackend, IDisposa
             int nonCurrentRun = 0;
             bool stoppedAtEndBound = false;
 
+            // The last head the walk added, and whether a head sorted below the head added before it. See
+            // "Key order over the row order".
+            string? lastAdded = null;
+            bool outOfKeyOrder = false;
+
             while (iterator.Valid() && result.Count < limit)
             {
                 // Key() returns a span over the iterator's current key — no byte[] copy.
@@ -3450,6 +3515,15 @@ internal sealed class SolariumPersistenceBackend : IPersistenceBackend, IDisposa
 
                 ReadOnlySpan<byte> keyBytes = rawKey[..^CurrentMarkerUtf8.Length];
 
+                // A proper prefix of the seek key sorts below the seek key, but its head sorts past the seek
+                // position when the next byte of the seek key sorts below '~' ("x" against the seek key "x_a").
+                // It is not part of the page.
+                if (keyBytes.Length < seekBytes.Length && seekBytes.StartsWith(keyBytes))
+                {
+                    iterator.Next();
+                    continue;
+                }
+
                 // A '~' extension of an inclusive bound key shares the "end~" row prefix the bound keeps,
                 // but sorts above the bound: leave it out and keep walking to the bound key's own rows.
                 if (endInclusive && endKey is not null && keyBytes.SequenceCompareTo(endBytes) > 0)
@@ -3465,13 +3539,36 @@ internal sealed class SolariumPersistenceBackend : IPersistenceBackend, IDisposa
 
                 result.Add((keyWithoutMarker, DecodeReadOnlyKeyValue(message)));
 
+                if (lastAdded is not null && CompareKeys(lastAdded, keyWithoutMarker) > 0)
+                    outOfKeyOrder = true;
+
+                lastAdded = keyWithoutMarker;
+
                 iterator.Next();
             }
 
-            // A walk that ended at the prefix end (or the end of the family) visited every row inside the
-            // bound; one that ended at the bound or at the limit may have left such heads unvisited.
-            if (endKey is not null && limit > 0 && (stoppedAtEndBound || result.Count >= limit))
-                AddHeadsOfEndKeyPrefixesSortedPastTheBound(iterator, shell, prefixBytes, seekBytes, endBytes, result, limit);
+            bool reachedLimit = limit > 0 && result.Count >= limit;
+
+            if (outOfKeyOrder)
+                SortInKeyOrder(result);
+
+            // A walk that stopped at the limit can have passed heads that belong in the page: the proper prefixes
+            // of its last head, and the '~' extensions of that head.
+            if (reachedLimit && lastAdded is not null)
+                AddHeadsPassedAfterLastHead(
+                    columnFamilyKeys, KeyValueHeadReader, lastAdded, seekBytes, lowerInclusive: true, prefixBytes.Length,
+                    useTildeRegistry: true, result, limit);
+
+            // A walk that ended at the prefix end (or the end of the family) visited every row inside the bound.
+            // One that ended at the bound or at the limit can have passed the heads of the proper prefixes of the
+            // end key, and the head of the end key itself.
+            if (endKey is not null && limit > 0 && (stoppedAtEndBound || reachedLimit) && endBytes.StartsWith(prefixBytes))
+            {
+                int shortest = Math.Max(prefixBytes.Length, ShortestPrefixAtOrAbove(endBytes, seekBytes, lowerInclusive: true));
+                AddHeadsPassedInRowOrder(
+                    columnFamilyKeys, KeyValueHeadReader, endBytes, shortest, includeKey: endInclusive,
+                    includeTildeExtensions: false, result, limit);
+            }
 
             return result;
         }
@@ -3491,8 +3588,9 @@ internal sealed class SolariumPersistenceBackend : IPersistenceBackend, IDisposa
     /// Rows of one logical key are the key followed by '~' and a suffix, so a row sorts at or above an
     /// exclusive bound exactly when its key does. For an inclusive bound the rows of the bound key itself
     /// start with "end~" and are kept; any other row above the bound is past it. The row order equals the
-    /// logical key order except where one key is a proper prefix of another whose next byte sorts below '~';
-    /// the pagination cursor and the page merge already rely on that equality, and this check does the same.
+    /// logical key order except where one key is a proper prefix of another (see "Key order over the row
+    /// order"): a proper prefix of the end key can have its head past the bound, and the walk reads such
+    /// heads directly after it stops.
     /// </summary>
     private static bool RowIsPastEndBound(ReadOnlySpan<byte> rawKey, ReadOnlySpan<byte> endBytes, bool endInclusive)
     {
@@ -3504,80 +3602,208 @@ internal sealed class SolariumPersistenceBackend : IPersistenceBackend, IDisposa
         return !(rawKey.Length > endBytes.Length && rawKey[endBytes.Length] == (byte)'~' && rawKey.StartsWith(endBytes));
     }
 
+    // ── Key order over the row order ───────────────────────────────────────────────────────
+    //
+    // A walk of a column family meets the head of key K at the bytes "K~CURRENT". That order is the
+    // order of the keys, except between a key and a longer key that starts with it: the head of "x"
+    // sorts after every row of "x_a", because '_' sorts below '~'. So a walk that stops after `limit`
+    // heads can hold a key that sorts after a key the walk did not meet.
+    //
+    // When key A sorts before key B and the head of A sorts after the head of B, A is a proper prefix
+    // of B. From this, when a walk from a lower bound stops at its `limit`-th head L, a key that is
+    // part of the first `limit` keys at or above the bound and that the walk did not meet is one of
+    // these keys:
+    //  - a proper prefix of L whose next byte in L sorts at or below '~';
+    //  - L followed by "~", "~C", ... or "~CURREN" (a key that contains '~').
+    // The scan reads the heads of those keys directly, sorts the page in key order and cuts it back to
+    // `limit`. A walk that ends at the end of its range met every head of the range, so it only sorts.
+    // The page cursor of a caller is the last key of the page, so pages that follow each other neither
+    // repeat a key nor skip one.
+
+    /// <summary>Decodes a head row of the key-value family that a direct lookup found.</summary>
+    private static readonly ValueReader<ReadOnlyKeyValueEntry> KeyValueHeadReader =
+        static value => DecodeReadOnlyKeyValue(UnserializeKeyValueMessageThreadCached(value));
+
+    /// <summary>Decodes a head row of the lock family that a direct lookup found.</summary>
+    private static readonly ValueReader<LockRow> LockHeadReader =
+        static value => DecodeLockRow(UnserializeLockMessageThreadCached(value));
+
     /// <summary>
-    /// Adds the heads the bounded walk cannot reach: a key that is a proper prefix of the end key sorts
-    /// below it, but its rows sort past the bound position whenever the end key's next byte sorts below
-    /// '~' (a key "a" against the bound "a/"), so the walk stops at the bound before it meets them. Such
-    /// a key is looked up directly instead. The candidates are the proper prefixes of the end key that
-    /// are at or after the seek key and inside the prefix: a seek that is not a prefix of the end key
-    /// leaves only the prefixes longer than the two keys' common prefix, so a probe such as "idx/5/"
-    /// against "idx/50" leaves none and pays nothing. A head the walk did visit is found in the page
-    /// again and skipped. Found heads are inserted in ordinal order and the page is cut back to
-    /// <paramref name="limit"/>. Runs with the walk's iterator and parse shell, after the walk.
+    /// Compares two keys in the order of their UTF-8 bytes, which is the order in which the column families
+    /// store and seek keys. This is ordinal order, except that a supplementary character sorts after the
+    /// characters from U+E000 to U+FFFF, where UTF-16 code units put it before them.
     /// </summary>
-    private static void AddHeadsOfEndKeyPrefixesSortedPastTheBound(
-        Iterator iterator,
-        RocksDbKeyValueMessage shell,
-        ReadOnlySpan<byte> prefixBytes,
-        ReadOnlySpan<byte> seekBytes,
-        ReadOnlySpan<byte> endBytes,
-        List<(string, ReadOnlyKeyValueEntry)> result,
+    private static int CompareKeys(string a, string b)
+    {
+        int common = a.AsSpan().CommonPrefixLength(b);
+
+        if (common == a.Length || common == b.Length)
+            return a.Length - b.Length;
+
+        return CodePointRank(a[common]) - CodePointRank(b[common]);
+    }
+
+    /// <summary>
+    /// Moves the surrogate code units above the code units from U+E000 to U+FFFF, so that UTF-16 code units
+    /// compare in code point order.
+    /// </summary>
+    private static int CodePointRank(char c) => c >= '\uE000' ? c - 0x800 : c >= '\uD800' ? c + 0x2000 : c;
+
+    private static void SortInKeyOrder<TRow>(List<(string, TRow)> page) =>
+        page.Sort(static (a, b) => CompareKeys(a.Item1, b.Item1));
+
+    /// <summary>
+    /// Inserts a head into a page that is in key order, and cuts the page back to <paramref name="limit"/>.
+    /// A key that the page already holds is not changed.
+    /// </summary>
+    private static void InsertInKeyOrder<TRow>(List<(string, TRow)> page, string key, TRow row, int limit)
+    {
+        int lo = 0;
+        int hi = page.Count;
+        while (lo < hi)
+        {
+            int mid = (lo + hi) >>> 1;
+            if (CompareKeys(page[mid].Item1, key) < 0)
+                lo = mid + 1;
+            else
+                hi = mid;
+        }
+
+        if (lo >= limit || (lo < page.Count && string.Equals(page[lo].Item1, key, StringComparison.Ordinal)))
+            return;
+
+        page.Insert(lo, (key, row));
+
+        if (page.Count > limit)
+            page.RemoveAt(page.Count - 1);
+    }
+
+    /// <summary>
+    /// The length of the shortest prefix of <paramref name="key"/> that sorts at or above
+    /// <paramref name="lower"/> (above it when <paramref name="lowerInclusive"/> is false), or
+    /// <see cref="int.MaxValue"/> when the key sorts below that bound. A shorter prefix of the key is also a
+    /// prefix of the bound, so it sorts below the bound.
+    /// </summary>
+    private static int ShortestPrefixAtOrAbove(ReadOnlySpan<byte> key, ReadOnlySpan<byte> lower, bool lowerInclusive)
+    {
+        int common = key.CommonPrefixLength(lower);
+
+        if (common == lower.Length)
+            return lowerInclusive ? common : common + 1;
+
+        if (common == key.Length || key[common] < lower[common])
+            return int.MaxValue;
+
+        return common + 1;
+    }
+
+    /// <summary>
+    /// Completes a page that a walk filled to <paramref name="limit"/> heads: reads the heads of the keys that
+    /// belong in the page but that the walk passed without meeting them (the proper prefixes of
+    /// <paramref name="lastKey"/> at or above the lower bound, and the '~' extensions of
+    /// <paramref name="lastKey"/>). With <paramref name="useTildeRegistry"/> set, the '~' extensions are read
+    /// only when the tilde registry can hold such a key; the lock family has no registry. The page must be in
+    /// key order. Each head found is inserted in key order and the page is cut back to <paramref name="limit"/>.
+    /// </summary>
+    private void AddHeadsPassedAfterLastHead<TRow>(
+        ColumnFamily family,
+        ValueReader<TRow> reader,
+        string lastKey,
+        ReadOnlySpan<byte> lower,
+        bool lowerInclusive,
+        int minimumLength,
+        bool useTildeRegistry,
+        List<(string, TRow)> page,
         int limit)
     {
-        if (!endBytes.StartsWith(prefixBytes))
-            return;
+        int keyLength = Encoding.UTF8.GetByteCount(lastKey);
 
-        int common = seekBytes.CommonPrefixLength(endBytes);
-
-        // The end key is at or below the seek key: the bounded range is empty.
-        if (common == endBytes.Length || (common < seekBytes.Length && seekBytes[common] > endBytes[common]))
-            return;
-
-        // Shortest candidate: the seek key itself when it is a prefix of the end key, otherwise one byte
-        // past the common prefix (a shorter prefix of the end key is a prefix of the seek key, so below it).
-        int minLength = Math.Max(prefixBytes.Length, common == seekBytes.Length ? seekBytes.Length : common + 1);
-        int maxLength = endBytes.Length - 1;
-        if (maxLength < minLength)
-            return;
-
-        int targetCapacity = maxLength + CurrentMarkerUtf8.Length;
         byte[]? rented = null;
-        Span<byte> target = targetCapacity <= KeyStackThreshold
+        Span<byte> keyBytes = keyLength <= KeyStackThreshold
             ? stackalloc byte[KeyStackThreshold]
-            : (rented = ArrayPool<byte>.Shared.Rent(targetCapacity));
+            : (rented = ArrayPool<byte>.Shared.Rent(keyLength));
 
         try
         {
-            for (int length = maxLength; length >= minLength; length--)
+            keyBytes = keyBytes[..keyLength];
+            Encoding.UTF8.GetBytes(lastKey, keyBytes);
+
+            int shortest = Math.Max(minimumLength, ShortestPrefixAtOrAbove(keyBytes, lower, lowerInclusive));
+
+            // An authoritative registry with no registered prefix that covers "lastKey~" proves that the store
+            // holds no '~' extension of the key.
+            bool includeTildeExtensions = !useTildeRegistry || !tildeRegistryAuthoritative || TildeRegistryBlocksSkip(keyBytes);
+
+            AddHeadsPassedInRowOrder(family, reader, keyBytes, shortest, includeKey: false, includeTildeExtensions, page, limit);
+        }
+        finally
+        {
+            if (rented is not null)
+                ArrayPool<byte>.Shared.Return(rented);
+        }
+    }
+
+    /// <summary>
+    /// Reads the heads that a walk in row order can pass without meeting them, and inserts each head that
+    /// exists into <paramref name="page"/> in key order, cut back to <paramref name="limit"/>. The candidate
+    /// keys are:
+    /// <list type="bullet">
+    /// <item>each proper prefix of <paramref name="key"/> that is at least <paramref name="shortestLength"/>
+    /// bytes long and whose next byte in the key sorts at or below '~'. A prefix whose next byte sorts above
+    /// '~' has its head before the rows of the key, so a walk that met the key met that head too. The bytes
+    /// of a multi-byte UTF-8 character all sort above '~', so no candidate cuts a character;</item>
+    /// <item>the key itself, when <paramref name="includeKey"/> is set;</item>
+    /// <item>when <paramref name="includeTildeExtensions"/> is set, the key followed by "~", "~C", ... or
+    /// "~CURREN". Such a key sorts after the key, and a longer key that starts with it can have its head
+    /// before the head of the key.</item>
+    /// </list>
+    /// Each candidate is one point lookup. The bloom filter of a table answers most lookups of a key that does
+    /// not exist without a data block read, and a miss copies nothing. The work grows with the square of the
+    /// key length, because each candidate is a separate row key.
+    /// </summary>
+    private void AddHeadsPassedInRowOrder<TRow>(
+        ColumnFamily family,
+        ValueReader<TRow> reader,
+        ReadOnlySpan<byte> key,
+        int shortestLength,
+        bool includeKey,
+        bool includeTildeExtensions,
+        List<(string, TRow)> page,
+        int limit)
+    {
+        int extensionCount = includeTildeExtensions ? CurrentMarkerUtf8.Length - 1 : 0;
+        int sourceLength = key.Length + extensionCount;
+
+        if (shortestLength > sourceLength)
+            return;
+
+        // One buffer holds the source, the key followed by "~CURREN", and after it the head of the current
+        // candidate: the first `length` bytes of the source followed by "~CURRENT".
+        int bufferLength = sourceLength + sourceLength + CurrentMarkerUtf8.Length;
+
+        byte[]? rented = null;
+        Span<byte> buffer = bufferLength <= KeyStackThreshold
+            ? stackalloc byte[KeyStackThreshold]
+            : (rented = ArrayPool<byte>.Shared.Rent(bufferLength));
+
+        try
+        {
+            Span<byte> source = buffer[..sourceLength];
+            Span<byte> head = buffer[sourceLength..bufferLength];
+
+            key.CopyTo(source);
+            CurrentMarkerUtf8[..extensionCount].CopyTo(source[key.Length..]);
+
+            for (int length = shortestLength; length <= sourceLength; length++)
             {
-                ReadOnlySpan<byte> candidate = endBytes[..length];
-                Span<byte> head = target[..(length + CurrentMarkerUtf8.Length)];
-                candidate.CopyTo(head);
+                if (length < key.Length ? key[length] > (byte)'~' : length == key.Length && !includeKey)
+                    continue;
+
+                source[..length].CopyTo(head);
                 CurrentMarkerUtf8.CopyTo(head[length..]);
 
-                iterator.Seek(head);
-                if (!iterator.Valid() || !iterator.Key().SequenceEqual(head))
-                    continue;
-
-                string key = Encoding.UTF8.GetString(candidate);
-                ReadOnlyKeyValueEntry entry = DecodeReadOnlyKeyValue(UnserializeKeyValueMessage(iterator.Value(), shell));
-
-                int lo = 0, hi = result.Count;
-                while (lo < hi)
-                {
-                    int mid = (lo + hi) >>> 1;
-                    if (string.CompareOrdinal(result[mid].Item1, key) < 0)
-                        lo = mid + 1;
-                    else
-                        hi = mid;
-                }
-
-                if (lo < result.Count && string.CompareOrdinal(result[lo].Item1, key) == 0)
-                    continue;
-
-                result.Insert(lo, (key, entry));
-                if (result.Count > limit)
-                    result.RemoveAt(result.Count - 1);
+                if (db.TryGet(head[..(length + CurrentMarkerUtf8.Length)], reader, out TRow? row, family))
+                    InsertInKeyOrder(page, Encoding.UTF8.GetString(source[..length]), row, limit);
             }
         }
         finally
@@ -3587,12 +3813,11 @@ internal sealed class SolariumPersistenceBackend : IPersistenceBackend, IDisposa
         }
     }
 
-
     /// <summary>
     /// Whole-family paged scan of the current key-value rows: iterates the <c>kv</c> column family
     /// keeping only <c>~CURRENT</c> rows (revision, no-revision-provenance and internal cursor rows
-    /// are skipped), returning keys strictly greater than the cursor — which is simply the last key
-    /// of the previous page — in ordinal order.
+    /// are skipped), returning the first <paramref name="limit"/> keys strictly greater than the cursor
+    /// — which is the last key of the previous page — in key order (see "Key order over the row order").
     /// </summary>
     public KeyValueScanPage ScanKeyValues(string? cursor, int limit)
     {
@@ -3616,17 +3841,22 @@ internal sealed class SolariumPersistenceBackend : IPersistenceBackend, IDisposa
     {
         List<(string, ReadOnlyKeyValueEntry)> items = [];
 
+        byte[] cursorBytes = cursor is null ? [] : Encoding.UTF8.GetBytes(cursor);
+
         using Iterator iterator = db.NewIterator(columnFamilyKeys);
 
         if (cursor is null)
             iterator.SeekToFirst();
         else
-            iterator.Seek(Encoding.UTF8.GetBytes(cursor));
+            iterator.Seek(cursorBytes);
 
         // One parse shell serves every row of the scan; fields are copied out per row.
         RocksDbKeyValueMessage shell = new();
 
         int nonCurrentRun = 0;
+
+        string? lastAdded = null;
+        bool outOfKeyOrder = false;
 
         while (iterator.Valid() && items.Count < limit)
         {
@@ -3648,25 +3878,48 @@ internal sealed class SolariumPersistenceBackend : IPersistenceBackend, IDisposa
 
             nonCurrentRun = 0;
 
-            string key = Encoding.UTF8.GetString(rawKey[..^CurrentMarkerUtf8.Length]);
+            ReadOnlySpan<byte> keyBytes = rawKey[..^CurrentMarkerUtf8.Length];
 
-            // The seek lands inside the cursor key's row block (its revision rows sort before the
-            // marker row), so the cursor key itself comes back once more — skip it.
-            if (cursor is not null && string.CompareOrdinal(key, cursor) <= 0)
+            // The cursor key and its proper prefixes sort at or below the cursor, but their heads sort past the
+            // seek position: the revision rows of the cursor key sort before its head, and the head of "x" sorts
+            // after the rows of the cursor "x_a". Skip them.
+            if (IsCursorOrPrefixOfCursor(keyBytes, cursorBytes, cursor is not null))
             {
                 iterator.Next();
                 continue;
             }
 
+            string key = Encoding.UTF8.GetString(keyBytes);
+
             RocksDbKeyValueMessage message = UnserializeKeyValueMessage(iterator.Value(), shell);
 
             items.Add((key, DecodeReadOnlyKeyValue(message)));
 
+            if (lastAdded is not null && CompareKeys(lastAdded, key) > 0)
+                outOfKeyOrder = true;
+
+            lastAdded = key;
+
             iterator.Next();
         }
 
+        if (outOfKeyOrder)
+            SortInKeyOrder(items);
+
+        if (limit > 0 && items.Count >= limit && lastAdded is not null)
+            AddHeadsPassedAfterLastHead(
+                columnFamilyKeys, KeyValueHeadReader, lastAdded, cursorBytes, lowerInclusive: cursor is null,
+                minimumLength: 0, useTildeRegistry: true, items, limit);
+
         return new(items, items.Count == limit ? items[^1].Item1 : null);
     }
+
+    /// <summary>
+    /// True when a head that a whole-family scan meets is the cursor key or a proper prefix of it, so it sorts
+    /// at or below the cursor and belongs to an earlier page.
+    /// </summary>
+    private static bool IsCursorOrPrefixOfCursor(ReadOnlySpan<byte> keyBytes, ReadOnlySpan<byte> cursorBytes, bool hasCursor) =>
+        hasCursor && keyBytes.Length <= cursorBytes.Length && cursorBytes.StartsWith(keyBytes);
 
     /// <summary>
     /// Whole-family paged scan of the lock rows: same marker filtering and cursor semantics as
@@ -3694,12 +3947,17 @@ internal sealed class SolariumPersistenceBackend : IPersistenceBackend, IDisposa
     {
         List<(string, LockRow)> items = [];
 
+        byte[] cursorBytes = cursor is null ? [] : Encoding.UTF8.GetBytes(cursor);
+
         using Iterator iterator = db.NewIterator(columnFamilyLocks);
 
         if (cursor is null)
             iterator.SeekToFirst();
         else
-            iterator.Seek(Encoding.UTF8.GetBytes(cursor));
+            iterator.Seek(cursorBytes);
+
+        string? lastAdded = null;
+        bool outOfKeyOrder = false;
 
         while (iterator.Valid() && items.Count < limit)
         {
@@ -3711,32 +3969,34 @@ internal sealed class SolariumPersistenceBackend : IPersistenceBackend, IDisposa
                 continue;
             }
 
-            string resource = Encoding.UTF8.GetString(rawKey[..^CurrentMarkerUtf8.Length]);
+            ReadOnlySpan<byte> resourceBytes = rawKey[..^CurrentMarkerUtf8.Length];
 
-            if (cursor is not null && string.CompareOrdinal(resource, cursor) <= 0)
+            if (IsCursorOrPrefixOfCursor(resourceBytes, cursorBytes, cursor is not null))
             {
                 iterator.Next();
                 continue;
             }
 
-            RocksDbLockMessage message = UnserializeLockMessageThreadCached(iterator.Value());
+            string resource = Encoding.UTF8.GetString(resourceBytes);
 
-            byte[]? owner;
-            if (MemoryMarshal.TryGetArray(message.Owner.Memory, out ArraySegment<byte> segment))
-                owner = segment.Array;
-            else
-                owner = message.Owner.ToByteArray();
+            items.Add((resource, DecodeLockRow(UnserializeLockMessageThreadCached(iterator.Value()))));
 
-            items.Add((resource, new(
-                owner,
-                message.FencingToken,
-                new(message.ExpiresNode, message.ExpiresPhysical, message.ExpiresCounter),
-                new(message.LastUsedNode, message.LastUsedPhysical, message.LastUsedCounter),
-                new(message.LastModifiedNode, message.LastModifiedPhysical, message.LastModifiedCounter),
-                (LockState)message.State)));
+            if (lastAdded is not null && CompareKeys(lastAdded, resource) > 0)
+                outOfKeyOrder = true;
+
+            lastAdded = resource;
 
             iterator.Next();
         }
+
+        if (outOfKeyOrder)
+            SortInKeyOrder(items);
+
+        // The lock family keeps no tilde registry, so the '~' extensions of the last resource are always read.
+        if (limit > 0 && items.Count >= limit && lastAdded is not null)
+            AddHeadsPassedAfterLastHead(
+                columnFamilyLocks, LockHeadReader, lastAdded, cursorBytes, lowerInclusive: cursor is null,
+                minimumLength: 0, useTildeRegistry: false, items, limit);
 
         return new(items, items.Count == limit ? items[^1].Item1 : null);
     }

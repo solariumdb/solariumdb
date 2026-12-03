@@ -102,6 +102,12 @@ batched reads that hit the page cache, and its writes slow down when readers use
 It also ports the durability floors, the scans, the checkpoints with their merge, the revision pruning, and the
 recovery from a storage failure by a reopen in place.
 
+A scan page is the first keys at or above its start, in key order. The prefix scans keep the first 4,096 keys in
+that order. A walk of a family meets the head of `x` after every row of `x_a`, because `_` sorts below `~`. When
+the walk stops at its page limit, the scan reads some heads directly. These are the heads of the keys that the
+last key starts with, and of the last key followed by `~` up to `~CURREN`. Then the scan sorts the page and cuts
+it back to the limit. A key that does not exist costs one point lookup, which the Bloom filter answers.
+
 A deleted key is released when age retention has passed its delete record and no snapshot hold is older. All its
 rows go except the current one, which has the revision that the next write continues from. The prune deletes in
 unsynced batches of up to 2,048 rows, and asks for a flush of the kv family when a sweep ends. If a power loss
@@ -156,6 +162,10 @@ The store implements Kahuna 1.15's storage-damage contract.
 - **Delete-triggered compaction.** There is no equivalent of `CompactOnDeletionCollector`. On a store that takes
   no other writes, the disk space of deleted keys is not released until writes push the deletes down.
 - **`MultiGet`** reads one column family per call. Batched reads here use the kv family only.
+- **Heads that a scan passed.** The scan reads each one with a point lookup that decodes the row in place. The
+  RocksDB backend reads them with one batched `MultiGet`. The scans do not record
+  `kahuna.scan.passed_head_lookups_total` and `kahuna.scan.passed_heads_found_total`, because the referenced
+  `Kahuna.Core` does not have these counters.
 - **Pruned-history floor after a fail-stop.** `GetPrunedHistoryFloor` reads the floor without a lock, as the
   RocksDB backend does, but a fail-stopped store throws, as for every other operation. The RocksDB backend
   answers the floor that it loaded before the fail-stop.
@@ -180,6 +190,8 @@ both environments.
 | `TestPruneWriteFailure` | A failed first batch of a sweep changes no row and no floor. The pass after the recovery releases all the keys. |
 | `TestRevisionAgeRetentionBoundary` | Age retention keeps the revision that a read at the cutoff sees, with and without a snapshot hold. A pass that stops at its budget leaves no gap. |
 | `TestRestoredStoreDurabilityFloor` | The removal of every floor, also after a reopen. A node on a restored store keeps its acknowledged writes after a kill. |
+| `TestPrefixKeyScanOrder` | Range, prefix and whole-family scans over keys that start with other keys (`x`, `x_a`, `x_b`) return each key once, in key order. Each check runs on the memtable, after a compaction and after a reopen. |
+| `TestPrefixKeyRangeScanOnNode` | A range scan through an embedded node returns each key once and ends, for each page size. It runs with resident entries and with queued writes. |
 
 One ported test is skipped. Its two cases, `DeletedKeySpace_GivesItsDiskSpaceBack_WithNoOtherWrites`, need
 delete-triggered compaction.
