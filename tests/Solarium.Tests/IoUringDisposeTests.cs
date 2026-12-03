@@ -154,6 +154,10 @@ public sealed class IoUringDisposeTests
 
         public void SubmitTimeout(long nanoseconds, IRingCompletion completion) => inner.SubmitTimeout(nanoseconds, completion);
 
+        public bool OnReactorThread => inner.OnReactorThread;
+
+        public void ScheduleOnReactor(Action<object?> callback, object? state) => inner.ScheduleOnReactor(callback, state);
+
         // The flag is read under the lock, so an operation is either held, and Release passes it on, or passed on now.
         private bool Hold(bool write, Action submit)
         {

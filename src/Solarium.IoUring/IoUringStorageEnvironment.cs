@@ -19,8 +19,11 @@ namespace Solarium.IoUring;
 /// <para>Each write is a hand-off to the reactor thread and back, which costs more than the pwrite it
 /// replaces. Reads skip the ring: a table read is one blocking read, usually from the page cache, and
 /// through the ring every caller's reads would run one at a time on the reactor thread.</para>
-/// <para>A fault that stops the reactor after it started leaves in-flight and later operations
-/// waiting forever. The fault is written to standard error.</para>
+/// <para>A fault that stops the reactor after it started leaves the operations already in the ring
+/// waiting forever: the reactor frees the ring without draining it. An operation still queued for the
+/// ring completes with <c>ECANCELED</c> and is done again on the calling thread, and one submitted
+/// after the fault throws <see cref="ObjectDisposedException"/>. The fault is written to standard
+/// error.</para>
 /// <para>Create one environment per process, and dispose it after every database that uses it is
 /// closed.</para>
 /// </remarks>
@@ -117,7 +120,12 @@ public sealed class IoUringStorageEnvironment : IStorageEnvironment, IDisposable
     /// </summary>
     public void MultiRead(Span<ReadRequest> requests) => IoUringStorageFile.MultiRead(requests);
 
-    /// <summary>Stops the reactor and joins its thread. Safe to call more than once.</summary>
+    /// <summary>
+    /// Stops the reactor and joins its thread. The stop cancels the operations in the ring, and the calling
+    /// thread of each one that completes with <c>ECANCELED</c> does it again synchronously. A write or a batch
+    /// read that goes to the ring after the stop throws <see cref="ObjectDisposedException"/>. Safe to call
+    /// more than once.
+    /// </summary>
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _disposed, 1) == 0)

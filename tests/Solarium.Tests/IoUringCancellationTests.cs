@@ -208,6 +208,10 @@ public sealed class IoUringCancellationTests
 
         public void SubmitTimeout(long nanoseconds, IRingCompletion completion) => inner.SubmitTimeout(nanoseconds, completion);
 
+        public bool OnReactorThread => inner.OnReactorThread;
+
+        public void ScheduleOnReactor(Action<object?> callback, object? state) => inner.ScheduleOnReactor(callback, state);
+
         // Callers on several threads (writers, the flush and compaction threads) share the count.
         private bool Failed(IRingCompletion completion)
         {
