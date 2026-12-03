@@ -39,7 +39,7 @@ jobs:
       - name: Pack
         run: dotnet pack -c Release --no-build -o packages
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: packages
           path: packages/*.nupkg
@@ -66,7 +66,7 @@ jobs:
       # What a failed run leaves: the results, the sequence of the tests of a stopped run, and the dumps of a hang.
       # Anyone can download the artifacts of a public repository, and a dump holds the environment of the test
       # process, so no secret may be in the environment of the Test step.
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: ${{ failure() }}
         with:
           name: test-results
