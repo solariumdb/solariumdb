@@ -63,7 +63,7 @@ internal sealed class CompactionMerge
         // Level 0 tables can overlap, one cursor each; the tables of a sorted level share no key, so
         // one cursor walks them all. A compaction reads every input once, so it fills no cache, as
         // RocksDB's compaction reads with fill_cache off, and each read of a file takes the bytes after the
-        // block too, as RocksDB's compaction_readahead_size.
+        // block too, as RocksDB's compaction_readahead_size (TableReader.NewCompactionCursor).
         List<IEntryCursor> cursors = new(compaction.Inputs.Length + 1);
         List<RangeTombstone> tombstones = [];
         List<TableReader> outputs = [];
@@ -72,12 +72,12 @@ internal sealed class CompactionMerge
         {
             if (compaction.StartLevel == 0)
                 foreach (TableReader table in compaction.Inputs)
-                    cursors.Add(table.NewCursor(fillCache: false, TableReader.CompactionReadahead));
+                    cursors.Add(table.NewCompactionCursor());
             else
-                cursors.Add(new SortedLevel(compaction.Inputs).NewCursor(fillCache: false, TableReader.CompactionReadahead));
+                cursors.Add(new SortedLevel(compaction.Inputs).NewCompactionCursor());
 
             if (compaction.OutputLevelInputs.Length > 0)
-                cursors.Add(new SortedLevel(compaction.OutputLevelInputs).NewCursor(fillCache: false, TableReader.CompactionReadahead));
+                cursors.Add(new SortedLevel(compaction.OutputLevelInputs).NewCompactionCursor());
 
             foreach (TableReader table in compaction.AllInputs)
                 tombstones.AddRange(table.Tombstones);

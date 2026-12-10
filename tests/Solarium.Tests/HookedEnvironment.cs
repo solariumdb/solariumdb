@@ -70,6 +70,13 @@ public sealed class HookedEnvironment(IStorageEnvironment inner) : IStorageEnvir
     /// </summary>
     public Func<string, long, bool> CorruptedReads { get; set; } = (_, _) => false;
 
+    /// <summary>
+    /// Called after each <see cref="IStorageFile.Read"/> that returned bytes, with the file path, the read offset and
+    /// the bytes read, on the reader's thread. A batch read (<see cref="IStorageEnvironment.MultiRead"/>) calls it for
+    /// each of its reads. Default: nothing.
+    /// </summary>
+    public Action<string, long, int> ReadDone { get; set; } = (_, _, _) => { };
+
     private int _openFileCount;
 
     /// <summary>The files opened through this environment and not disposed yet.</summary>
@@ -161,6 +168,9 @@ public sealed class HookedEnvironment(IStorageEnvironment inner) : IStorageEnvir
             int read = file.Read(buffer, offset);
             if (read > 0 && hooks.CorruptedReads(path, offset))
                 buffer[0] ^= 0xFF;
+
+            if (read > 0)
+                hooks.ReadDone(path, offset, read);
 
             return read;
         }

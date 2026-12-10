@@ -151,6 +151,7 @@ public sealed class SolariumDb : IDisposable
     // The owner that keys this database's tables in a block cache it shares with other databases.
     private readonly long _cacheOwner = Cache.NewOwner();
     private readonly List<Cache> _blockCaches = [];   // under _tablesLock: every block cache a table of this database used
+    private readonly Statistics? _statistics;   // where the tables count their cache lookups and data block reads
     private readonly Action<long>? _beforeMemTableInsert;
     private readonly Action? _afterReadVersion;
     private readonly Action? _afterManifestSave;
@@ -230,6 +231,7 @@ public sealed class SolariumDb : IDisposable
         _directory = directory;
         _lock = lockFile;
         _environment = options.Environment;
+        _statistics = options.Statistics;
         _writerSpinTicks = (long)(options.WriterSpin.TotalSeconds * Stopwatch.Frequency);
         _writerShortSpinTicks = Math.Min(_writerSpinTicks, (long)(options.WriterShortSpin.TotalSeconds * Stopwatch.Frequency));
         _spinProbeInterval = Math.Max(0, options.WriterSpinProbeInterval);
@@ -3222,11 +3224,12 @@ public sealed class SolariumDb : IDisposable
 
     // What a table of the family at level keeps in the family's block cache, under this database's owner: its index
     // and filter when the family asks, pinned at level 0 when it asks that too, and its data blocks when it asks;
-    // otherwise the index and filter stay resident in the reader, and every data block is read from the file.
+    // otherwise the index and filter stay resident in the reader, and every data block is read from the file. The
+    // table counts its lookups and reads in the database's statistics, with a cache or without one.
     private TableCaching Caching(ColumnFamilyOptions options, int level)
     {
         if (options.BlockCache is not Cache cache)
-            return TableCaching.Resident;
+            return TableCaching.Resident with { Statistics = _statistics };
 
         lock (_tablesLock)
             if (!_blockCaches.Contains(cache))
@@ -3234,7 +3237,7 @@ public sealed class SolariumDb : IDisposable
 
         return new TableCaching(cache, _cacheOwner, options.CacheIndexAndFilterBlocks,
             options.CacheIndexAndFilterBlocks && level == 0 && options.PinL0FilterAndIndexBlocksInCache,
-            options.CacheIndexAndFilterBlocksWithHighPriority, options.CacheDataBlocks);
+            options.CacheIndexAndFilterBlocksWithHighPriority, options.CacheDataBlocks, _statistics);
     }
 
     // Every table of the family, level 0 newest first and each sorted level in key order, as the

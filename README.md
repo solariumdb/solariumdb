@@ -65,7 +65,7 @@ Solarium is young, and its on-disk format may change.
 | Corruption checks | Checksums are bound to a block's table and offset, and each table file is checked against the manifest. Damage throws `SolariumException` with `IsCorruption`. |
 | Storage | Memtable flushes, LZ4 compression, WAL rotation with a size cap, and leveled compaction with dynamic level sizing and concurrent compactions. |
 | Resource limits | A rate limiter, `bytes_per_sync`, write stalls, a memtable budget that databases can share (`WriteBufferManager`), and a block cache. |
-| Monitoring | The RocksDB properties and live-file metadata that Kommander reads. |
+| Monitoring | The RocksDB properties and live-file metadata that Kommander reads, and RocksDB statistics for the block cache hits and misses and for the reads of data blocks from table files. |
 | `Solarium.Kommander` | Passes Kommander's conformance suite and the behavior tests of its RocksDB backend, and implements its storage-damage contract. |
 | `Solarium.Kahuna` | Passes the behavior tests of Kahuna's RocksDB backend, and implements its storage-damage contract. |
 

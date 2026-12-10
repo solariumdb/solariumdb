@@ -392,3 +392,26 @@ A scratch program, which is not in the repository, measured `Get` on 2026-10-26.
 - A cache that fits all the partitions was 2% to 7% slower than resident ones.
 - A cache of a quarter of them was 2.5 times slower from one thread, and 11 to 20 times slower from 16, where the misses' decoded partitions were garbage.
 - Opening a store adds about 1.2% to 1.7% of its table bytes to the heap, or 2.4% to 3.4% with LZ4. A reader whose partitions are cached has only the top-level index, 0.04% of its table.
+
+### Statistics
+
+This test measured the cost of `DbOptions.Statistics` on Kahuna's `small` gets, on 2026-12-09. The machine was not the one above. It was an Apple M3 (8 CPUs) with 8 GB of memory and macOS, on the default environment. There were three builds, and each ran in turn, in three sessions:
+
+1. The commit before the counters.
+2. The counters, with no `Statistics` object. This is the setting of `Solarium.Kahuna` and `SolariumWAL`.
+3. The counters, with a `Statistics` object on the Kahuna store.
+
+The values are medians of the three sessions, as ratios to the commit before. The last column is a second run, with `PinL0FilterAndIndexBlocksInCache` off in both builds.
+
+| Case | No `Statistics` | `Statistics` | `Statistics`, level 0 not pinned |
+| --- | ---: | ---: | ---: |
+| get, 1 thread | 0.98 | 0.98 | 1.00 |
+| get-miss, 1 thread | 0.99 | 0.98 | 1.00 |
+| get-batch16, 1 thread | 1.01 | 1.00 | 0.99 |
+| get, 8 threads | 1.01 | 1.02 | 1.00 |
+| get-miss, 8 threads | 1.06 | 1.10 | 1.04 |
+| get-batch16, 8 threads | 0.99 | 0.98 | 1.00 |
+
+- **No measurable cost.** All ratios are within the spread of the sessions of one build. That spread was up to 6%, once 11%, and up to 51% for misses from 8 threads. The CPU time and the allocations per operation did not change, at 808 bytes per get.
+- **What a get counted.** The `small` store stays in level 0, where Kahuna pins the partitions. So a get counted one data block read, two atomic adds, and no cache lookup. With level 0 not pinned, a get also counted about 1.5 partition lookups.
+- **Not measured.** `large` needs more free disk than the machine had, and io_uring needs Linux.

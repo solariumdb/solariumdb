@@ -51,6 +51,7 @@ internal sealed class TableReader : IEntrySource, IDisposable
     private readonly Cache? _blockCache;   // the data blocks, when they are cached
     private readonly long _cacheOwner;
     private readonly bool _highPriority;   // the partitions go into the cache at high priority
+    private readonly Statistics? _statistics;   // the database's: its reads count their cache lookups and data block reads here
     private CacheEntry[]? _pinned;   // Interlocked: the pinned cache entries, one per partition, until Unpin or Dispose
     private readonly RangeTombstone[] _tombstones;
     private readonly FragmentedTombstones? _fragments;   // past MemTable.LinearTombstoneLimit tombstones
@@ -84,6 +85,7 @@ internal sealed class TableReader : IEntrySource, IDisposable
         _blockCache = caching.DataBlocks ? caching.Cache : null;
         _cacheOwner = caching.Owner;
         _highPriority = caching.HighPriority;
+        _statistics = caching.Statistics;
         if (_cache is null || !caching.IndexAndFilter)
         {
             _resident = blocks;
@@ -252,7 +254,7 @@ internal sealed class TableReader : IEntrySource, IDisposable
 
         // The partition's last entry is at or after (key, snapshot), so the first entry at or after it is in
         // the partition, and the partition's filter has the key if that entry is a version of it.
-        IndexAndFilter blocks = Partition(partition, fillCache);
+        IndexAndFilter blocks = Partition(partition, fillCache, compaction: false);
         if (!blocks.Filter.MayContain(hash))
             return false;
 
@@ -274,18 +276,33 @@ internal sealed class TableReader : IEntrySource, IDisposable
     /// cache holds them; the block becomes the most recently used. False when the table does not cache data blocks,
     /// or on a miss. The block is the cache's and never changes; it comes with a reference that the caller releases
     /// (<see cref="NativeBlock.Release"/>) in a <c>finally</c>, and its bytes stay valid until then, after an
-    /// eviction too.
+    /// eviction too. The lookup counts as a hit or a miss in the database's statistics.
     /// </summary>
-    public bool TryGetCachedBlock(DataBlockHandle handle, [NotNullWhen(true)] out NativeBlock? entries)
-    {
-        if (_blockCache is not null && _blockCache.TryGet(BlockKey(handle.Offset), out object? cached))
-        {
-            entries = (NativeBlock)cached;
-            return true;
-        }
+    public bool TryGetCachedBlock(DataBlockHandle handle, [NotNullWhen(true)] out NativeBlock? entries) =>
+        TryGetCachedBlock(handle, compaction: false, out entries);
 
+    /// <summary>
+    /// Counts a read of a data block of <paramref name="bytes"/> bytes that a batch made from the table's file
+    /// (<see cref="IStorageEnvironment.MultiRead"/>) for a lookup, in the database's statistics.
+    /// </summary>
+    public void CountDataBlockRead(int bytes) => _statistics?.RecordDataBlockRead(bytes);
+
+    // TryGetCachedBlock, for a lookup or a compaction: a compaction never fills the cache, so its lookups do not count.
+    private bool TryGetCachedBlock(DataBlockHandle handle, bool compaction, [NotNullWhen(true)] out NativeBlock? entries)
+    {
         entries = null;
-        return false;
+        if (_blockCache is null)
+            return false;
+
+        bool hit = _blockCache.TryGet(BlockKey(handle.Offset), out object? cached);
+        if (!compaction)
+            _statistics?.RecordDataBlockLookup(hit);
+
+        if (!hit)
+            return false;
+
+        entries = (NativeBlock)cached!;
+        return true;
     }
 
     /// <summary>
@@ -406,7 +423,7 @@ internal sealed class TableReader : IEntrySource, IDisposable
         if (partition == _partitions.Count)
             return _lastKey;
 
-        TableIndex index = Partition(partition, fillCache).Index;
+        TableIndex index = Partition(partition, fillCache, compaction: false).Index;
         int low = index.FindBlockAtOrAfter(limit);
         BlockBuffer block = DataBlock(new DataBlockHandle(index, partition, low), fillCache);
         try
@@ -452,14 +469,22 @@ internal sealed class TableReader : IEntrySource, IDisposable
     /// third data block in a row, a read takes <see cref="InitialReadahead"/> bytes, and each read after it twice
     /// as many, up to <see cref="MaxReadahead"/>. A seek to another place starts again with single blocks.
     /// </remarks>
-    public IEntryCursor NewCursor(bool fillCache) => new Cursor(this, fillCache, readahead: 0);
+    public IEntryCursor NewCursor(bool fillCache) => new Cursor(this, fillCache, readahead: 0, compaction: false);
 
     /// <summary>
     /// A cursor as <see cref="NewCursor(bool)"/> gives, whose every read of the file takes
-    /// <paramref name="readahead"/> bytes, from the first one: for a reader that takes every entry, as a
-    /// compaction does with <see cref="CompactionReadahead"/>. 0 reads ahead as <see cref="NewCursor(bool)"/> does.
+    /// <paramref name="readahead"/> bytes, from the first one, for a reader that takes every entry. 0 reads ahead as
+    /// <see cref="NewCursor(bool)"/> does.
     /// </summary>
-    public IEntryCursor NewCursor(bool fillCache, int readahead) => new Cursor(this, fillCache, readahead);
+    public IEntryCursor NewCursor(bool fillCache, int readahead) => new Cursor(this, fillCache, readahead, compaction: false);
+
+    /// <summary>
+    /// A cursor for a compaction, which reads every entry once: it fills no cache, as RocksDB's compaction reads
+    /// with <c>fill_cache</c> off, every read of the file takes <see cref="CompactionReadahead"/> bytes, and the
+    /// database's statistics count its reads in <see cref="Ticker.CompactReadBytes"/> and not its cache lookups,
+    /// apart from the reads of the workload.
+    /// </summary>
+    public IEntryCursor NewCompactionCursor() => new Cursor(this, fillCache: false, CompactionReadahead, compaction: true);
 
     /// <summary>
     /// Writes the table file's bytes, all <see cref="TableProperties.Size"/> of them, to the start of
@@ -531,8 +556,9 @@ internal sealed class TableReader : IEntrySource, IDisposable
 
     // A partition's index and filter, from the reader, from its pinned entry, or from the cache; on a miss they
     // are read from the file and verified, and cached unless fillCache is false. An evicted copy that a caller
-    // still holds stays valid: the blocks of a table never change.
-    private IndexAndFilter Partition(int partition, bool fillCache)
+    // still holds stays valid: the blocks of a table never change. Only a lookup in the cache counts in the
+    // statistics: as a hit or a miss for a read, and as the bytes a miss reads for a compaction.
+    private IndexAndFilter Partition(int partition, bool fillCache, bool compaction)
     {
         if (_resident is not null)
             return _resident[partition];
@@ -542,8 +568,12 @@ internal sealed class TableReader : IEntrySource, IDisposable
             return (IndexAndFilter)pinned[partition].Value;
 
         CacheKey key = PartitionKey(partition);
-        if (_cache!.TryGet(key, out object? cached))
-            return (IndexAndFilter)cached;
+        bool hit = _cache!.TryGet(key, out object? cached);
+        if (!compaction)
+            _statistics?.RecordPartitionLookup(hit);
+
+        if (hit)
+            return (IndexAndFilter)cached!;
 
         IndexAndFilter blocks;
         try
@@ -554,6 +584,9 @@ internal sealed class TableReader : IEntrySource, IDisposable
         {
             throw Corrupt(Number, $"index partition {partition} read again from the file does not decode");
         }
+
+        if (compaction)
+            _statistics?.RecordCompactionRead(_partitions.Index.Size(partition) + (long)_partitions.FilterSize(partition));
 
         return fillCache ? (IndexAndFilter)_cache.Insert(key, blocks, blocks.Charge, _highPriority) : blocks;
     }
@@ -566,6 +599,7 @@ internal sealed class TableReader : IEntrySource, IDisposable
     /// The entries of the data block <paramref name="handle"/> names: the cache's block, or read from the file and
     /// verified, and cached when <paramref name="fillCache"/> is set and the table caches data blocks. The caller
     /// disposes the buffer when it is done with the entries, which releases the cached block or returns the pooled array.
+    /// The lookup in the cache and the read of the file count in the database's statistics.
     /// </summary>
     /// <exception cref="SolariumException">The block is damaged.</exception>
     public BlockBuffer DataBlock(DataBlockHandle handle, bool fillCache)
@@ -601,6 +635,7 @@ internal sealed class TableReader : IEntrySource, IDisposable
         try
         {
             ReadExactly(_file, raw.AsSpan(0, handle.Size), handle.Offset, Number);
+            _statistics?.RecordDataBlockRead(handle.Size);
             entries = DecodeBlock(raw, handle, out length);
             return entries;
         }
@@ -973,6 +1008,18 @@ internal sealed class TableReader : IEntrySource, IDisposable
         return SolariumException.Corruption($"SSTable {TableFormat.FileName(Number)} is corrupt: data block {block} at offset {offset} has a valid checksum but does not decode: {cause.Message}", cause);
     }
 
+    // Counts a cursor's read of the file for data blocks: a compaction's apart from the reads of the workload.
+    private void CountCursorRead(int bytes, bool compaction)
+    {
+        if (_statistics is null)
+            return;
+
+        if (compaction)
+            _statistics.RecordCompactionRead(bytes);
+        else
+            _statistics.RecordDataBlockRead(bytes);
+    }
+
     // Reads the entries of one data block at a time in place, with no copy of a key or a value: the block is the
     // cache's, which the cursor holds a reference on, or bytes in a buffer of the cursor's own. It keeps the index of
     // the partition it reads until it moves to another partition, as RocksDB's iterators keep the index block they
@@ -981,8 +1028,9 @@ internal sealed class TableReader : IEntrySource, IDisposable
     // A block that the cache does not hold comes from the file: alone, into a pooled buffer, or out of the window,
     // a pooled buffer that one read fills with the block and the bytes after it, so the blocks that follow cost no
     // read. The entries of a block that is not compressed are read where they lie in the window, which is filled
-    // again only when the cursor moves to a block outside it.
-    private sealed class Cursor(TableReader table, bool fillCache, int readahead) : IEntryCursor
+    // again only when the cursor moves to a block outside it. Each read of the file counts once in the statistics, as a
+    // read of data blocks, or a compaction's read when the cursor is a compaction's.
+    private sealed class Cursor(TableReader table, bool fillCache, int readahead, bool compaction) : IEntryCursor
     {
         private TableIndex? _partitionIndex;
         private int _loadedPartition = -1;
@@ -1090,7 +1138,7 @@ internal sealed class TableReader : IEntrySource, IDisposable
         {
             if (_loadedPartition != partition)
             {
-                _partitionIndex = table.Partition(partition, fillCache).Index;
+                _partitionIndex = table.Partition(partition, fillCache, compaction).Index;
                 _loadedPartition = partition;
             }
 
@@ -1129,7 +1177,7 @@ internal sealed class TableReader : IEntrySource, IDisposable
         // the steps over it read its fields with no check of their own.
         private void LoadBlock(DataBlockHandle handle)
         {
-            if (table.TryGetCachedBlock(handle, out NativeBlock? cached))
+            if (table.TryGetCachedBlock(handle, compaction, out NativeBlock? cached))
                 _cached = cached;
             else
                 ReadBlock(handle);
@@ -1195,6 +1243,7 @@ internal sealed class TableReader : IEntrySource, IDisposable
                     // Not a window until the read fills it: a failed read leaves bytes of another place.
                     _windowLength = 0;
                     ReadExactly(table._file, _window.AsSpan(0, ahead), offset, table.Number);
+                    table.CountCursorRead(ahead, compaction);
                     _windowOffset = offset;
                     _windowLength = ahead;
                     source = _window;
@@ -1203,6 +1252,7 @@ internal sealed class TableReader : IEntrySource, IDisposable
                 {
                     _pooled = ArrayPool<byte>.Shared.Rent(size);
                     ReadExactly(table._file, _pooled.AsSpan(0, size), offset, table.Number);
+                    table.CountCursorRead(size, compaction);
                     source = _pooled;
                 }
 

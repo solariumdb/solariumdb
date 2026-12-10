@@ -278,6 +278,7 @@ internal static class ReadPath
             environment.MultiRead(requests);
             for (int b = 0; b < blocks.Count; b++)
             {
+                blocks[b].Table.CountDataBlockRead(requests[b].BytesRead);
                 entries[b] = blocks[b].Table.DecodeReadBlock(raw[b]!, requests[b].BytesRead, blocks[b].Handle, out lengths[b]);
                 if (fillCache)
                     blocks[b].Table.CacheBlock(blocks[b].Handle, entries[b].AsSpan(0, lengths[b]));

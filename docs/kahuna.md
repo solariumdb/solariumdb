@@ -147,6 +147,9 @@ The store implements Kahuna 1.15's storage-damage contract.
 - **Tuning.** Direct reads, Bloom filter settings, statistics and `--rocksdb-shared-memory` do not apply. The
   Bloom filter has 10 bits per key. The kv family has up to three memtables of 64 MiB and the locks family up to
   two of 8 MiB, as in the RocksDB backend.
+- **Statistics.** The store does not set `DbOptions.Statistics`, because `IPersistenceBackend` has no member that
+  reports block cache hits and misses. When one exists, a `Statistics` object of the store's own reports the store
+  alone, also when the Raft log's `SolariumWAL` shares the cache.
 - **Checkpoints.** They have no WAL, and the live store is not flushed. The tables are hard links, or copies on
   another file system. The content of the memtables goes to tables of the copy.
 - **Compression.** Both families use LZ4. The RocksDB backend uses Snappy.

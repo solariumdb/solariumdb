@@ -186,6 +186,8 @@ The cache is an LRU of a byte capacity, split into shards. Each shard has a high
 
 With `ReadOptions.FillCache` false, a miss is not cached. Compactions read this way. A table that closes erases its partitions, and its data blocks are left to the LRU. A database that closes erases all its entries. A `WriteBufferManager` created with the cache charges the memtables to it as pinned entries of 256 KiB.
 
+`DbOptions.Statistics` counts the lookups of one database, not of the cache, because one cache can serve several databases. Each table gets the database's `Statistics` when it opens. It counts each lookup of a read as a hit or a miss, and each read of a data block from its file. A compaction's cursor counts only the bytes it reads. Each counter has one stripe for each processor, 128 bytes apart. A read adds to the stripe of its processor with an atomic add, so readers on different processors do not write the same cache line. `GetTickerCount` adds up the stripes. The counters do not use the shard locks, so a cache that takes no lock on lookups can count the same way.
+
 ## Checkpoints
 
 `CreateCheckpoint` copies the database to a new directory, as of one sequence number in all families.

@@ -89,6 +89,13 @@ public sealed record DbOptions
     public long DbWriteBufferSize { get; init; }
 
     /// <summary>
+    /// Where the database counts its lookups in the block cache and its reads of data blocks from table files, as
+    /// RocksDB's <c>statistics</c>. The host creates it and reads it; one object on several databases sums their counts.
+    /// Default: none, and the database counts nothing.
+    /// </summary>
+    public Statistics? Statistics { get; init; }
+
+    /// <summary>
     /// How long a writer that waits for its group to commit spins before it blocks, while most such
     /// spins end in time. Default: 20 µs. Most unsynced groups end within it, so a waiting writer
     /// seldom needs a thread wake, which is on the path of its group. When writers outnumber CPUs,

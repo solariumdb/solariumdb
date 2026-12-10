@@ -62,6 +62,7 @@ The values that `ValueReader` and `IValueVisitor` receive belong to the engine a
 | `BytesPerSync` | 0, or 1 MiB with a `RateLimiter` | `bytes_per_sync`, for table files |
 | `WriteBufferManager` | none | `write_buffer_manager`. Overrides `DbWriteBufferSize`. |
 | `DbWriteBufferSize` | 0 (none) | `db_write_buffer_size` |
+| `Statistics` | none | `statistics`. See [Statistics](#statistics). |
 | `Environment` | `DefaultStorageEnvironment` | `env` (see [storage-environments.md](storage-environments.md)) |
 
 ## Other types and options
@@ -72,6 +73,7 @@ The values that `ValueReader` and `IValueVisitor` receive belong to the engine a
 | `Cache(capacity, shardBits, highPriorityPoolRatio)` | `NewLRUCache` with `strict_capacity_limit = false` and a default ratio of 0.5. Its members are `Capacity`, `SetCapacity`, `Usage` and `PinnedUsage`. |
 | `WriteBufferManager(bufferSize, cache)` | `WriteBufferManager` with `allow_stall` off. Its members are `BufferSize`, `SetBufferSize`, `MemoryUsage` and `MutableMemoryUsage`. |
 | `RateLimiter(bytesPerSecond, refillPeriod, autoTuned, fairness)` | `NewGenericRateLimiter`. Its members are `SetBytesPerSecond`, `SingleBurstBytes`, `TotalBytesThrough`, `TotalRequests` and `TotalWait`. |
+| `Statistics()`, `Ticker` | `CreateDBStatistics` and `Tickers`. The members are `GetTickerCount`, `Reset`, `ToString` and the static `TickerName` (`TickersNameMap`). |
 | `IStorageFile.SyncRange(offset, length)` | `FSWritableFile::RangeSync` |
 | `IStorageEnvironment.MultiRead(requests)`, `ReadRequest(file, buffer, offset)` | `FSRandomAccessFile::MultiRead` with `FSReadRequest`, but one batch can span files. By default the requests are read one after another. |
 
@@ -86,3 +88,23 @@ The values that `ValueReader` and `IValueVisitor` receive belong to the engine a
 | Database | `num-running-flushes`, `num-running-compactions`, `is-write-stopped`, `actual-delayed-write-rate` |
 
 The values match RocksDB's for the same writes, flushes and compactions. The [memory figures](rocksdb-differences.md#memory-figures) are an exception.
+
+## Statistics
+
+A `Statistics` object on `DbOptions.Statistics` counts the tickers below. A database without one counts nothing. If several databases use one object, it adds their counts together, as in RocksDB. To read the counts of one database, give each database its own object. This is also correct when the databases share one `Cache`.
+
+| `Ticker` | Name | What it counts |
+| --- | --- | --- |
+| `BlockCacheHit`, `BlockCacheMiss` | `rocksdb.block.cache.hit`, `rocksdb.block.cache.miss` | The sum of the three kinds below |
+| `BlockCacheIndexHit`, `BlockCacheIndexMiss` | `rocksdb.block.cache.index.hit`, `rocksdb.block.cache.index.miss` | Lookups of an index and filter partition. After a miss, the read reads the two blocks of the partition from the file. |
+| `BlockCacheFilterHit`, `BlockCacheFilterMiss` | `rocksdb.block.cache.filter.hit`, `rocksdb.block.cache.filter.miss` | The same lookups as the index tickers (see [rocksdb-differences.md](rocksdb-differences.md#statistics)) |
+| `BlockCacheDataHit`, `BlockCacheDataMiss` | `rocksdb.block.cache.data.hit`, `rocksdb.block.cache.data.miss` | Lookups of a data block. Only a family with `CacheDataBlocks` looks up its data blocks. |
+| `DataBlockReadCount`, `DataBlockReadBytes` | `solarium.data.block.read.count`, `solarium.data.block.read.bytes` | Reads of table files for data blocks, and their bytes as the file holds them. None: RocksDB has no such ticker. |
+| `CompactReadBytes` | `rocksdb.compact.read.bytes` | The bytes that compactions read from the tables they merge |
+
+- **Which reads count.** Only `Get`, `TryGet`, `MultiGet` and iterators count lookups and data block reads. A compaction looks up blocks too, but it never fills the cache, so its lookups do not count. Its reads count in `CompactReadBytes` only.
+- **When a lookup occurs.** A read looks up a block only if the cache can hold that block. A partition that is resident or pinned is not looked up. A table puts its partitions in the cache when it opens, with no lookup.
+- **Readahead.** An iterator that reads ahead takes several data blocks in one read of the file. That read counts once, with all its bytes.
+- **Files, not the drive.** A data block read is a read of a file. The OS page cache can answer it, and a buffered read does not tell which one answered. `DataBlockReadCount` is the load that the block cache did not take, not the I/O of the drive.
+
+The block cache hit ratio is `BlockCacheHit / (BlockCacheHit + BlockCacheMiss)`. Use the data tickers for the ratio of data blocks. With `CacheDataBlocks` off, which is the default, every data block comes from a file, and `DataBlockReadCount` counts those reads.

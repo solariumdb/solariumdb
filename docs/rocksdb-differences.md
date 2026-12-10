@@ -86,6 +86,15 @@ RocksDB is the reference behavior. A deliberate difference is listed on this pag
 - **Iterator readahead** grows from 8 KiB to 256 KiB as in RocksDB. There is no `readahead_size`.
 - **`Prev`** searches all the sources at each step, which makes it slower than `Next`.
 
+## Statistics
+
+- **Tickers.** `Statistics` has only the tickers of `Ticker`: the block cache hits and misses of each block kind, `rocksdb.compact.read.bytes`, and two tickers of its own. It has no histograms, no `StatsLevel` and no `getAndResetTickerCount`.
+- **Index and filter.** A partition's index and filter are one cache entry. Each lookup of the entry counts as one index lookup and one filter lookup, so the two counts are always equal. RocksDB looks up the two blocks separately, and an iterator looks up the index only.
+- **Data blocks.** Without `CacheDataBlocks`, a read does not look up its data blocks, and the data hit and miss counts stay at 0. RocksDB always caches data blocks when it has a cache, so each of its data block reads is a lookup.
+- **Data block reads.** `solarium.data.block.read.count` and `solarium.data.block.read.bytes` count the reads of table files for data blocks, outside compactions. RocksDB has no ticker for these. The nearest counters are `block_read_count` and `block_read_byte` of RocksDB's per-thread `PerfContext`, which count blocks, not reads.
+- **Compactions.** The lookups of a compaction do not count, because a compaction never fills the cache. RocksDB counts them.
+- **Cost.** The counters have one stripe for each processor, as RocksDB's have one for each core.
+
 ## Close
 
 `Dispose` flushes the current WAL file, so writes before a clean close survive a power loss. RocksDB's close writes the WAL to the OS and does not flush it, and unsynced writes need `SyncWAL` first. If the flush fails, `Dispose` throws after the close completes.

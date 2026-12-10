@@ -75,14 +75,13 @@ internal sealed class SortedLevel : IEntrySource
     }
 
     /// <inheritdoc />
-    public IEntryCursor NewCursor(bool fillCache) => new Cursor(this, fillCache, readahead: 0);
+    public IEntryCursor NewCursor(bool fillCache) => new Cursor(this, fillCache, compaction: false);
 
     /// <summary>
-    /// A cursor as <see cref="NewCursor(bool)"/> gives, whose reads of each file take <paramref name="readahead"/>
-    /// bytes at a time from the first one (<see cref="TableReader.NewCursor(bool, int)"/>), for a reader that takes
-    /// every entry, as a compaction does.
+    /// A cursor as <see cref="NewCursor(bool)"/> gives, for a compaction: it walks each file with
+    /// <see cref="TableReader.NewCompactionCursor"/>.
     /// </summary>
-    public IEntryCursor NewCursor(bool fillCache, int readahead) => new Cursor(this, fillCache, readahead);
+    public IEntryCursor NewCompactionCursor() => new Cursor(this, fillCache: false, compaction: true);
 
     /// <summary>The file whose key range holds <paramref name="key"/>, the only one that can have a version of it; null when none does.</summary>
     public TableReader? TableFor(ReadOnlySpan<byte> key)
@@ -124,7 +123,7 @@ internal sealed class SortedLevel : IEntrySource
     }
 
     // One file's cursor at a time; it moves to the next file when the current one ends, and disposes the one it leaves.
-    private sealed class Cursor(SortedLevel level, bool fillCache, int readahead) : IEntryCursor
+    private sealed class Cursor(SortedLevel level, bool fillCache, bool compaction) : IEntryCursor
     {
         private IEntryCursor? _current;
         private int _file;
@@ -181,7 +180,10 @@ internal sealed class SortedLevel : IEntrySource
         {
             _current?.Dispose();
             _file = file;
-            _current = file < level._tables.Length ? level._tables[file].NewCursor(fillCache, readahead) : null;
+            if (file >= level._tables.Length)
+                _current = null;
+            else
+                _current = compaction ? level._tables[file].NewCompactionCursor() : level._tables[file].NewCursor(fillCache);
         }
     }
 }
