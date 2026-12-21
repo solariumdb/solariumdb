@@ -8,7 +8,7 @@ things that a Kahuna node stores, and the node does not need the native RocksDB 
 | `--storage solarium` | `SolariumPersistenceBackendProvider` | The key-value and lock data, through `SolariumPersistenceBackend` |
 | `--wal-storage solarium` | `SolariumWalProvider` | The Raft log, through `SolariumWAL` ([Solarium.Kommander](kommander.md)) |
 
-It needs Kahuna 1.19.3 or later.
+It needs Kahuna 1.21.4 or later.
 
 ## Use it
 
@@ -100,7 +100,9 @@ batched reads that hit the page cache, and its writes slow down when readers use
 | Keys | `{key}~CURRENT` for the current row, `{key}~{revision}` for each retained revision, `{key}~NOREV` for the no-revision provenance |
 
 It also ports the durability floors, the scans, the checkpoints with their merge, the revision pruning, and the
-recovery from a storage failure by a reopen in place.
+recovery from a storage failure by a reopen in place. As in the RocksDB backend, the age cutoff and the time budget
+of the revision prune read the node's clock (`KahunaConfiguration.Clock`), which the provider passes to the store, so
+a simulation decides when revisions age.
 
 A scan page is the first keys at or above its start, in key order. The prefix scans keep the first 4,096 keys in
 that order. A walk of a family meets the head of `x` after every row of `x_a`, because `_` sorts below `~`. When
@@ -166,9 +168,15 @@ The store implements Kahuna 1.15's storage-damage contract.
   no other writes, the disk space of deleted keys is not released until writes push the deletes down.
 - **`MultiGet`** reads one column family per call. Batched reads here use the kv family only.
 - **Heads that a scan passed.** The scan reads each one with a point lookup that decodes the row in place. The
-  RocksDB backend reads them with one batched `MultiGet`. The scans do not record
-  `kahuna.scan.passed_head_lookups_total` and `kahuna.scan.passed_heads_found_total`, because the referenced
-  `Kahuna.Core` does not have these counters.
+  RocksDB backend reads them with one batched `MultiGet`. Both count the lookups in
+  `kahuna.scan.passed_head_lookups_total` and the heads found in `kahuna.scan.passed_heads_found_total`: the
+  RocksDB backend once for each `MultiGet`, this store once for each scan step that reads heads.
+- **Delete records in range scans.** The RocksDB backend steps over the delete records of a range scan without a
+  row in the page, and seeks past a run of 64 or more of them that an earlier scan recorded
+  (`IPersistenceBackend.StepsOverDeadRuns`, on by default since Kahuna 1.21). This store does not: each delete
+  record is a row of its page, and Kahuna's key-value layer drops it, as on the other backends. A scan returns the
+  same keys, but a range with many deleted keys costs one row read for each delete record, and a range with no
+  live key can take a long time.
 - **Pruned-history floor after a fail-stop.** `GetPrunedHistoryFloor` reads the floor without a lock, as the
   RocksDB backend does, but a fail-stopped store throws, as for every other operation. The RocksDB backend
   answers the floor that it loaded before the fail-stop.
@@ -192,6 +200,7 @@ both environments.
 | `TestDeletedKeyDiskRelease` | A pruned key is released, and can be written again after a restart. |
 | `TestPruneWriteFailure` | A failed first batch of a sweep changes no row and no floor. The pass after the recovery releases all the keys. |
 | `TestRevisionAgeRetentionBoundary` | Age retention keeps the revision that a read at the cutoff sees, with and without a snapshot hold. A pass that stops at its budget leaves no gap. |
+| `TestBackendNodeClock` | The age cutoff and the time budget of the revision prune read the node's clock, also when the provider opens the store. |
 | `TestRestoredStoreDurabilityFloor` | The removal of every floor, also after a reopen. A node on a restored store keeps its acknowledged writes after a kill. |
 | `TestPrefixKeyScanOrder` | Range, prefix and whole-family scans over keys that start with other keys (`x`, `x_a`, `x_b`) return each key once, in key order. Each check runs on the memtable, after a compaction and after a reopen. |
 | `TestPrefixKeyRangeScanOnNode` | A range scan through an embedded node returns each key once and ends, for each page size. It runs with resident entries and with queued writes. |

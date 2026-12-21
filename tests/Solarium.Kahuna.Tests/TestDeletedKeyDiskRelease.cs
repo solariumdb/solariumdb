@@ -4,6 +4,7 @@ using Kahuna;
 using Kahuna.Server.KeyValues;
 using Kahuna.Server.Persistence.Backend;
 using Kahuna.Server.Persistence.Providers;
+using Kahuna.Server.Time;
 using Kahuna.Shared.KeyValue;
 using Kommander.Time;
 using Microsoft.Extensions.Logging;
@@ -181,6 +182,8 @@ public sealed class TestDeletedKeyDiskRelease : IDisposable
         public IPersistenceBackend Open(PersistenceBackendContext context) => Opened = _inner.Open(context);
 
         public IPersistenceBackend OpenAt(string directory, string revision, ILogger logger) => _inner.OpenAt(directory, revision, logger);
+
+        public IPersistenceBackend OpenAt(string directory, string revision, ILogger logger, NodeClock clock) => _inner.OpenAt(directory, revision, logger, clock);
 
         public string DataDirectory(string storageRoot, string revision) => _inner.DataDirectory(storageRoot, revision);
 

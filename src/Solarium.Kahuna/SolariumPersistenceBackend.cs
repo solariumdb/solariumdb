@@ -10,6 +10,7 @@ using Kahuna.Persistence.Protos;
 using Kahuna.Server.Persistence;
 using Kahuna.Server.Persistence.Backend;
 using Kahuna.Server.Persistence.Pitr;
+using Kahuna.Server.Time;
 using Kommander.Time;
 using Kommander.WAL;
 using Microsoft.Extensions.Logging;
@@ -183,6 +184,9 @@ internal sealed class SolariumPersistenceBackend : IPersistenceBackend, IDisposa
     /// store methods' failure contract. Never null (falls back to <see cref="NullLogger"/>).
     /// </summary>
     private readonly ILogger logger;
+
+    /// <summary>The clock of the node that owns the store: revision age retention and the prune time budget read it.</summary>
+    private readonly NodeClock clock;
 
     // Durable pruned-history floor, stored in the kv column family under a reserved meta key and
     // written in the SAME WriteBatch as the revision deletes that advance it — so a crash can never
@@ -562,12 +566,16 @@ internal sealed class SolariumPersistenceBackend : IPersistenceBackend, IDisposa
     /// families keep their index and filter blocks in <paramref name="blockCache"/>, pinned at level 0, as the
     /// RocksDB backend's do in its block cache; null, the default, is <see cref="SharedBlockCache"/>.
     /// <paramref name="writeBufferManager"/>, when given, charges the store's memtables to a budget it may share
-    /// with other databases, the node's WAL among them.
+    /// with other databases, the node's WAL among them. <paramref name="clock"/> is the clock of the node that
+    /// owns the store, which the revision age retention and the prune time budget read; null is
+    /// <see cref="NodeClock.System"/>. The RocksDB backend takes the clock as its first parameter; here it comes
+    /// last, so that the callers that do not pass one keep their calls.
     /// </summary>
     public SolariumPersistenceBackend(string path = ".", string dbRevision = "v1", ILogger? logger = null, IStorageEnvironment? environment = null,
         long compactionBytesPerSec = 0, int maxBackgroundCompactions = 0, Cache? blockCache = null,
-        WriteBufferManager? writeBufferManager = null)
+        WriteBufferManager? writeBufferManager = null, NodeClock? clock = null)
     {
+        this.clock = clock ?? NodeClock.System;
         this.path = path;
         this.dbRevision = dbRevision;
         this.environment = environment ?? DefaultStorageEnvironment.Instance;
@@ -3759,7 +3767,9 @@ internal sealed class SolariumPersistenceBackend : IPersistenceBackend, IDisposa
     /// </list>
     /// Each candidate is one point lookup. The bloom filter of a table answers most lookups of a key that does
     /// not exist without a data block read, and a miss copies nothing. The work grows with the square of the
-    /// key length, because each candidate is a separate row key.
+    /// key length, because each candidate is a separate row key. The lookups and the heads they found go to
+    /// <c>kahuna.scan.passed_head_lookups_total</c> and <c>kahuna.scan.passed_heads_found_total</c>, once for
+    /// the call, where the RocksDB backend records them once for each batched <c>MultiGet</c>.
     /// </summary>
     private void AddHeadsPassedInRowOrder<TRow>(
         ColumnFamily family,
@@ -3794,6 +3804,8 @@ internal sealed class SolariumPersistenceBackend : IPersistenceBackend, IDisposa
             key.CopyTo(source);
             CurrentMarkerUtf8[..extensionCount].CopyTo(source[key.Length..]);
 
+            int lookups = 0;
+            int found = 0;
             for (int length = shortestLength; length <= sourceLength; length++)
             {
                 if (length < key.Length ? key[length] > (byte)'~' : length == key.Length && !includeKey)
@@ -3802,9 +3814,16 @@ internal sealed class SolariumPersistenceBackend : IPersistenceBackend, IDisposa
                 source[..length].CopyTo(head);
                 CurrentMarkerUtf8.CopyTo(head[length..]);
 
+                lookups++;
                 if (db.TryGet(head[..(length + CurrentMarkerUtf8.Length)], reader, out TRow? row, family))
+                {
+                    found++;
                     InsertInKeyOrder(page, Encoding.UTF8.GetString(source[..length]), row, limit);
+                }
             }
+
+            if (lookups > 0)
+                PersistenceBackendMetrics.RecordPassedHeadLookups(lookups, found);
         }
         finally
         {
@@ -4400,9 +4419,9 @@ internal sealed class SolariumPersistenceBackend : IPersistenceBackend, IDisposa
         // (one key always makes progress, so a caller that arrives with a spent budget still moves
         // forward) and, in a sweep, every SweepBudgetCheckRows stepped rows.
         bool budgeted = timeBudget != Timeout.InfiniteTimeSpan && timeBudget != TimeSpan.MaxValue;
-        long budgetStart = Stopwatch.GetTimestamp();
+        long budgetStart = clock.GetTimestamp();
 
-        bool BudgetExhausted() => budgeted && Stopwatch.GetElapsedTime(budgetStart) >= timeBudget;
+        bool BudgetExhausted() => budgeted && clock.GetElapsedTime(budgetStart) >= timeBudget;
 
         using PruneWalkCursor walk = new(this);
         PruneWriteBuffer writes = new(this);
@@ -4629,7 +4648,7 @@ internal sealed class SolariumPersistenceBackend : IPersistenceBackend, IDisposa
         if (retentionAge <= TimeSpan.Zero)
             return true;
 
-        long cutoffPhysical = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - (long)retentionAge.TotalMilliseconds;
+        long cutoffPhysical = clock.UnixTimeMilliseconds - (long)retentionAge.TotalMilliseconds;
         return cutoffPhysical <= quiescence.AgeFrontierPhysical;
     }
 
@@ -4686,7 +4705,7 @@ internal sealed class SolariumPersistenceBackend : IPersistenceBackend, IDisposa
         bool needAge = retentionAge > TimeSpan.Zero;
         bool needFloor = floorTimestamp != HLCTimestamp.Zero;
         long cutoffPhysical = needAge
-            ? DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - (long)retentionAge.TotalMilliseconds
+            ? clock.UnixTimeMilliseconds - (long)retentionAge.TotalMilliseconds
             : long.MinValue;
 
         // The memo answers most visits of a hot key without touching the store: nothing to delete

@@ -204,8 +204,12 @@ public sealed class SolariumWalTests : IDisposable
         using EnvironmentScope scope = Environments.Create(environment);
         using SolariumWAL wal = Wals.Open(scope.Environment, _directory.Path);
         byte[] payload = Incompressible(PayloadSize);
-        List<RaftLog> rows = [.. Enumerable.Range(1, 10).Select(id => Proposed(id, 4 + id, payload))];
+        List<RaftLog> rows = [.. Enumerable.Range(1, 19).Select(id => Proposed(id, 4 + id, payload))];
         Assert.Equal(RaftOperationStatus.Success, wal.Write([(1, rows)]));
+
+        // The highest id bounds the rows that the install reads. A node reads it when it starts, and its reverse seek
+        // reads the last row whole, once until a truncation forgets it: it is known before anything is measured.
+        Assert.Equal(19, wal.GetMaxLog(1));
 
         for (int round = 0; round < 2; round++)
         {
@@ -219,7 +223,7 @@ public sealed class SolariumWalTests : IDisposable
             Assert.Equal(-1, wal.GetTermAt(1, 99));
 
             // One marker, so the row it commits is probed on its own, and absorbed into the frontier.
-            long id = (4 * round) + 1;
+            long id = (9 * round) + 1;
             Assert.InRange(Allocated(() => Assert.Equal(RaftOperationStatus.Success, wal.Write([(1, [Committed(id, 4 + id)])]))), 0, Limit);
             Assert.Equal((4 * round) + 1, wal.CommitMarkersAbsorbed);
             Assert.Equal(3 * round, wal.MarkerHeadersPrefetched);
@@ -230,9 +234,15 @@ public sealed class SolariumWalTests : IDisposable
             Assert.Equal((4 * round) + 4, wal.CommitMarkersAbsorbed);
             Assert.Equal((3 * round) + 3, wal.MarkerHeadersPrefetched);
 
-            // The row at the boundary has the boundary's term, so the install keeps the rows above it. It writes a
-            // checkpoint row over the boundary's, so each round has a boundary of its own.
-            Assert.InRange(Allocated(() => Assert.Equal((RaftOperationStatus.Success, false), wal.InstallSnapshotBoundary(1, snapshotIndex: 9 + round, lastIncludedTerm: 13 + round, sync: false))), 0, Limit);
+            // The row at the boundary has the boundary's term, so the install keeps the rows above it. It reads the
+            // header of each row between the frontier and the boundary, and deletes the four Proposed rows there. It
+            // writes a checkpoint row over the boundary's, so each round has a boundary of its own.
+            long boundary = id + 8;
+            Assert.InRange(Allocated(() => Assert.Equal((RaftOperationStatus.Success, false), wal.InstallSnapshotBoundary(1, snapshotIndex: boundary, lastIncludedTerm: 4 + boundary, sync: false))), 0, Limit);
+            for (long below = id + 4; below < boundary; below++)
+                Assert.Equal(-1, wal.GetTermAt(1, below));
+
+            Assert.Equal(5 + boundary, wal.GetTermAt(1, boundary + 1));
             wal.FlushMemTablesForTesting(wait: true);
         }
 

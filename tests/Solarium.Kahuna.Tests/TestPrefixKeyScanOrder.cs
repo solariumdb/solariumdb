@@ -1,3 +1,4 @@
+using System.Diagnostics.Metrics;
 using System.Text;
 using Kahuna.Server.KeyValues;
 using Kahuna.Server.Locks.Data;
@@ -192,6 +193,52 @@ public sealed class TestPrefixKeyScanOrder : IDisposable
                 Assert.Equal(["a", "a/x"], Keys(Page(store, "a", null, "a/x", true, 100)));
                 Assert.Equal(["a"], Keys(Page(store, "a", null, "a/x", true, 1)));
             });
+    }
+
+    /// <summary>
+    /// Each head that a scan reads directly, after its walk passed it, counts in
+    /// <c>kahuna.scan.passed_head_lookups_total</c>, and each one that exists in <c>kahuna.scan.passed_heads_found_total</c>,
+    /// as the batched reads of the RocksDB backend count. A scan with no head to read records nothing.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(Environments.Available), MemberType = typeof(Environments))]
+    public void The_heads_that_a_scan_reads_after_its_walk_count_in_the_scan_metrics(string environment)
+    {
+        using EnvironmentScope scope = Environments.Create(environment);
+        using SolariumPersistenceBackend store = Open(scope);
+        Assert.True(store.StoreKeyValues([KeyValueItem("a", 1, 1), KeyValueItem("a/x", 1, 1), KeyValueItem("b/x", 1, 1)]));
+
+        Assert.Equal((1, 1), CountPassedHeadLookups(() => Assert.Equal(["a"], Keys(Page(store, "a", "a", "a", true, 100)))));
+        Assert.Equal((1, 0), CountPassedHeadLookups(() => Assert.Empty(Page(store, "b", "b", "b", true, 100))));
+        Assert.Equal((0, 0), CountPassedHeadLookups(() => Assert.Empty(Page(store, "a", "a", "a", false, 100))));
+    }
+
+    // The passed-head lookups and the heads found that the scan records on the calling thread: other tests that run at
+    // the same time record on their own threads.
+    private static (long Lookups, long Found) CountPassedHeadLookups(Action scan)
+    {
+        int thread = Environment.CurrentManagedThreadId;
+        long lookups = 0;
+        long found = 0;
+        using MeterListener listener = new();
+        listener.InstrumentPublished = static (instrument, owner) =>
+        {
+            if (instrument.Meter.Name == "Kahuna" && instrument.Name is "kahuna.scan.passed_head_lookups_total" or "kahuna.scan.passed_heads_found_total")
+                owner.EnableMeasurementEvents(instrument);
+        };
+        listener.SetMeasurementEventCallback<long>((instrument, value, _, _) =>
+        {
+            if (Environment.CurrentManagedThreadId != thread)
+                return;
+
+            if (instrument.Name == "kahuna.scan.passed_head_lookups_total")
+                lookups += value;
+            else
+                found += value;
+        });
+        listener.Start();
+        scan();
+        return (lookups, found);
     }
 
     /// <summary>

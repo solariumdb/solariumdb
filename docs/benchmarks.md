@@ -82,7 +82,7 @@ A compaction scenario prints its write amplification (flush and compaction bytes
 
 ### `Solarium.Kommander.Benchmarks`
 
-It measures `RocksDbWAL` from Kommander 1.11.3 and `SolariumWAL` on both environments, with their default tuning. Each writer thread has one partition, as in `RaftManager`.
+It measures `RocksDbWAL` from Kommander 1.16.14 and `SolariumWAL` on both environments, with their default tuning. Each writer thread has one partition, as in `RaftManager`.
 
 ```sh
 dotnet run -c Release --project benchmarks/Solarium.Kommander.Benchmarks -- [--cases quick|full] [--only <text>] \

@@ -1,11 +1,12 @@
 // Copied without changes from Kommander (https://github.com/kahunakv/kommander), MIT License,
-// Copyright (c) 2025 Andres Gutierrez: Kommander.Tests/WAL/WalConformanceTests.cs at commit 1bee500,
-// the commit that set version 1.11.3; the abstract suite is unchanged at da42e2e, which set 1.16.0, the
-// version Solarium.Kommander references. Only the abstract suite is copied; the subclasses for Kommander's
-// own backends are left out. Copy it again, whole, when the package moves to a newer Kommander.
+// Copyright (c) 2025 Andres Gutierrez: Kommander.Tests/WAL/WalConformanceTests.cs at commit 9fb2d7c, the commit
+// that set version 1.16.14, the version Solarium.Kommander references. Only the abstract suite is copied; the
+// subclasses for Kommander's own backends are left out. It needs TestTempDirectories, copied beside it. Copy it
+// again, whole, when the package moves to a newer Kommander.
 
 
 using Kommander.Data;
+using Kommander.Time;
 using Kommander.WAL;
 using Microsoft.Extensions.Logging.Abstractions;
 
@@ -18,14 +19,27 @@ namespace Kommander.Tests.WAL;
 /// <para>Adapters that do not persist checkpoint metadata (e.g. InMemoryWAL) set
 /// <see cref="SupportsCheckpoints"/> to <c>false</c> to skip checkpoint-specific assertions.</para>
 /// </summary>
-public abstract class WalConformanceTests
+public abstract class WalConformanceTests : IDisposable
 {
+    private readonly TestTempDirectories tempDirectories = new();
+
     /// <summary>
-    /// Creates a fresh adapter instance. The out <paramref name="cleanup"/> action should release
-    /// any temporary resources (directories, files) created alongside the adapter.
-    /// The adapter itself is disposed by each test via <c>using</c>.
+    /// Creates a fresh adapter instance. The adapter itself is disposed by each test via <c>using</c>.
+    ///
+    /// <para>The out <paramref name="cleanup"/> action runs in the test's <c>finally</c> block, while
+    /// the adapter is still open. It may release only what can be released under an open adapter. A
+    /// data directory cannot: take it from <see cref="CreateTempDirectory"/>, which deletes it after
+    /// the test has closed the adapter.</para>
     /// </summary>
     protected abstract IWAL CreateWal(out Action cleanup);
+
+    /// <summary>
+    /// Creates a data directory for an adapter. It is deleted when the test class is disposed, after
+    /// the test's <c>using</c> has closed the adapter; see <see cref="TestTempDirectories"/>.
+    /// </summary>
+    protected string CreateTempDirectory(string prefix) => tempDirectories.Create(prefix);
+
+    public void Dispose() => tempDirectories.Dispose();
 
     /// <summary>
     /// Override to <c>false</c> for adapters that do not persist checkpoint log types
@@ -333,6 +347,60 @@ public abstract class WalConformanceTests
             wal.Write([(46, [new RaftLog { Id = 1, Term = 0, Type = RaftLogType.Committed, LogType = "t" }])]);
             Assert.Equal(0, wal.GetTermAt(46, 1));   // present with term 0
             Assert.Equal(-1, wal.GetTermAt(46, 2));  // absent
+        }
+        finally { cleanup(); }
+    }
+
+    // ──────────────────────────── GetTermAndTimeAt ──────────────────────────────
+
+    [Fact]
+    public void GetTermAndTimeAt_ExactId_ReturnsTermAndTime_WithPayloadPresent()
+    {
+        // The restore reads the soft-floor entry's time with its term; the durable backends decode it
+        // without the payload, so a large payload must not shift or hide the time fields.
+        using IWAL wal = CreateWal(out Action cleanup);
+        try
+        {
+            HLCTimestamp first = new(2, 1_800_000_000_123, 4);
+            HLCTimestamp second = new(3, 1_800_000_009_999, uint.MaxValue);
+            wal.Write([(140, [
+                new RaftLog { Id = 1, Term = 3, Type = RaftLogType.Committed, Time = first, LogType = "t", LogData = new byte[64 * 1024] },
+                new RaftLog { Id = 2, Term = 5, Type = RaftLogType.Proposed, Time = second, LogType = "t", LogData = [1, 2, 3] },
+            ])]);
+
+            Assert.Equal((3L, first), wal.GetTermAndTimeAt(140, 1));
+            Assert.Equal((5L, second), wal.GetTermAndTimeAt(140, 2));
+            Assert.Equal(wal.GetTermAt(140, 1), wal.GetTermAndTimeAt(140, 1).Term);
+        }
+        finally { cleanup(); }
+    }
+
+    [Fact]
+    public void GetTermAndTimeAt_AbsentId_ReturnsNegativeOneAndZeroTime()
+    {
+        // Same "absent" contract as GetTermAt: a hole, an id past the end and an empty partition are -1.
+        using IWAL wal = CreateWal(out Action cleanup);
+        try
+        {
+            Assert.Equal((-1L, HLCTimestamp.Zero), wal.GetTermAndTimeAt(141, 1));
+
+            wal.Write([(142, [Log(id: 1, term: 1), Log(id: 3, term: 9)])]);
+            Assert.Equal((-1L, HLCTimestamp.Zero), wal.GetTermAndTimeAt(142, 2));
+            Assert.Equal((-1L, HLCTimestamp.Zero), wal.GetTermAndTimeAt(142, 99));
+        }
+        finally { cleanup(); }
+    }
+
+    [Fact]
+    public void GetTermAndTimeAt_ZeroTermAndZeroTime_ReturnsThemNotAbsent()
+    {
+        // A present entry stored with term 0 and no timestamp (proto3 omits both on the wire) is
+        // present: term 0, time zero — not the -1 "absent" answer.
+        using IWAL wal = CreateWal(out Action cleanup);
+        try
+        {
+            wal.Write([(143, [new RaftLog { Id = 1, Term = 0, Type = RaftLogType.CommittedCheckpoint, LogType = "t" }])]);
+            Assert.Equal((0L, HLCTimestamp.Zero), wal.GetTermAndTimeAt(143, 1));
         }
         finally { cleanup(); }
     }
@@ -1137,16 +1205,18 @@ public abstract class WalConformanceTests
         using IWAL wal = CreateWal(out Action cleanup);
         try
         {
+            // The unresolved types stand above the checkpoint: below it, they would hold it back (see
+            // TestCheckpointOverUnresolvedRow).
             wal.Write([(74, [
-                new RaftLog { Id = 1, Term = 1, Type = RaftLogType.Proposed,             LogType = "t" },
-                new RaftLog { Id = 2, Term = 1, Type = RaftLogType.Committed,            LogType = "t" },
-                new RaftLog { Id = 3, Term = 1, Type = RaftLogType.ProposedCheckpoint,   LogType = "t" },
-                new RaftLog { Id = 4, Term = 1, Type = RaftLogType.RolledBack,           LogType = "t" },
-                new RaftLog { Id = 5, Term = 1, Type = RaftLogType.RolledBackCheckpoint, LogType = "t" },
-                new RaftLog { Id = 6, Term = 1, Type = RaftLogType.CommittedCheckpoint,  LogType = "t" },
-                new RaftLog { Id = 7, Term = 1, Type = RaftLogType.Committed,            LogType = "t" }
+                new RaftLog { Id = 1, Term = 1, Type = RaftLogType.Committed,            LogType = "t" },
+                new RaftLog { Id = 2, Term = 1, Type = RaftLogType.RolledBack,           LogType = "t" },
+                new RaftLog { Id = 3, Term = 1, Type = RaftLogType.CommittedCheckpoint,  LogType = "t" },
+                new RaftLog { Id = 4, Term = 1, Type = RaftLogType.RolledBackCheckpoint, LogType = "t" },
+                new RaftLog { Id = 5, Term = 1, Type = RaftLogType.Committed,            LogType = "t" },
+                new RaftLog { Id = 6, Term = 1, Type = RaftLogType.ProposedCheckpoint,   LogType = "t" },
+                new RaftLog { Id = 7, Term = 1, Type = RaftLogType.Proposed,             LogType = "t" }
             ])]);
-            Assert.Equal(6, wal.GetLastCheckpoint(74));
+            Assert.Equal(3, wal.GetLastCheckpoint(74));
         }
         finally { cleanup(); }
     }
@@ -1646,6 +1716,55 @@ public abstract class WalConformanceTests
             Assert.Equal(2, wal.ReadLogs(10).Count);
             Assert.Empty(wal.ReadLogs(11));
             Assert.Equal(2, wal.ReadLogs(12).Count);
+        }
+        finally { cleanup(); }
+    }
+
+    /// <summary>
+    /// A reclaim removes the persisted HLC floor with the rows. The floor runs 10 s ahead of the newest
+    /// entry, and an empty log makes the restore merge it into the node clock. So a floor that outlives
+    /// the rows moves the clock ahead when the node hosts the partition again. The hard state stays: a
+    /// node that hosts the partition again must not vote a second time in a term.
+    /// </summary>
+    [Fact]
+    public void DeletePartitionWAL_RemovesTheHlcFloor_KeepsHardStateAndOtherFloors()
+    {
+        using IWAL wal = CreateWal(out Action cleanup);
+        try
+        {
+            wal.Write([(1, [Log(id: 1)])]);
+            Assert.True(wal.PersistHlcFloor(1, 5_000));
+            Assert.True(wal.PersistHlcFloor(11, 6_000)); // the key of partition 1 is a prefix of this key
+            Assert.True(wal.PersistHardState(1, currentTerm: 4, votedFor: "node2"));
+
+            Assert.Equal(RaftOperationStatus.Success, wal.DeletePartitionWAL(1));
+
+            Assert.Equal(0, wal.GetHlcFloor(1));
+            Assert.Equal(6_000, wal.GetHlcFloor(11));
+            Assert.True(wal.TryGetHardState(1, out long term, out string? votedFor));
+            Assert.Equal(4, term);
+            Assert.Equal("node2", votedFor);
+
+            // The next occupant of the id writes its own floor.
+            Assert.True(wal.PersistHlcFloor(1, 7_000));
+            Assert.Equal(7_000, wal.GetHlcFloor(1));
+        }
+        finally { cleanup(); }
+    }
+
+    /// <summary>
+    /// A partition can hold a floor and no row: the row write failed, or a truncation removed the rows.
+    /// The reclaim must remove the floor in that state too.
+    /// </summary>
+    [Fact]
+    public void DeletePartitionWAL_WithoutRows_RemovesTheHlcFloor()
+    {
+        using IWAL wal = CreateWal(out Action cleanup);
+        try
+        {
+            Assert.True(wal.PersistHlcFloor(9, 5_000));
+            Assert.Equal(RaftOperationStatus.Success, wal.DeletePartitionWAL(9));
+            Assert.Equal(0, wal.GetHlcFloor(9));
         }
         finally { cleanup(); }
     }

@@ -4,6 +4,7 @@ using Kahuna.Server.KeyValues;
 using Kahuna.Server.Locks.Data;
 using Kahuna.Server.Persistence;
 using Kahuna.Server.Persistence.Backend;
+using Kahuna.Server.Time;
 using Kommander.Time;
 using Microsoft.Extensions.Logging.Abstractions;
 using Solarium.Tests;
@@ -235,7 +236,7 @@ public sealed class TestStorageCorruption : IDisposable
     {
         using EnvironmentScope scope = Environments.Create(environment);
         using (SolariumPersistenceBackend backend = Open(scope))
-            Assert.True(backend.WriteStoreIdentity(PersistentStoreIdentity.Create("localhost:1")));
+            Assert.True(backend.WriteStoreIdentity(PersistentStoreIdentity.Create("localhost:1", NodeClock.System)));
 
         PutRawKvRow(scope, "\0store_identity"u8.ToArray(), Encoding.UTF8.GetBytes("garbage"));
         using SolariumPersistenceBackend reopened = Open(scope);
@@ -249,7 +250,7 @@ public sealed class TestStorageCorruption : IDisposable
     public void A_store_is_stamped_once_and_keeps_its_identity_across_a_reopen(string environment)
     {
         using EnvironmentScope scope = Environments.Create(environment);
-        PersistentStoreIdentity identity = PersistentStoreIdentity.Create("node-a:2070");
+        PersistentStoreIdentity identity = PersistentStoreIdentity.Create("node-a:2070", NodeClock.System);
         using (SolariumPersistenceBackend backend = Open(scope))
         {
             Assert.True(backend.SupportsStoreIdentity);
@@ -300,7 +301,7 @@ public sealed class TestStorageCorruption : IDisposable
         using EnvironmentScope scope = Environments.Create(environment);
         using (SolariumPersistenceBackend backend = Open(scope))
         {
-            Assert.True(backend.WriteStoreIdentity(PersistentStoreIdentity.Create("localhost:1")));
+            Assert.True(backend.WriteStoreIdentity(PersistentStoreIdentity.Create("localhost:1", NodeClock.System)));
             Assert.True(backend.StoreKeyValues([MakeItem("image/k", 1)]));
             backend.CreateCheckpointAsOf(_directory.Combine("image"), 10, new HLCTimestamp(0, long.MaxValue, 0), TestContext.Current.CancellationToken);
         }
@@ -320,7 +321,7 @@ public sealed class TestStorageCorruption : IDisposable
         string source = _directory.Combine("source");
         using (SolariumPersistenceBackend backend = Open(scope))
         {
-            Assert.True(backend.WriteStoreIdentity(PersistentStoreIdentity.Create("other-node:1")));
+            Assert.True(backend.WriteStoreIdentity(PersistentStoreIdentity.Create("other-node:1", NodeClock.System)));
             Assert.True(backend.StoreKeyValues([MakeItem("merge/a", 1)]));
             backend.CreateCheckpoint(source, 10, new HLCTimestamp(0, 1, 0));
         }
@@ -364,7 +365,7 @@ public sealed class TestStorageCorruption : IDisposable
         Assert.False(backend.StoreLocks([new PersistenceRequestItem("lock/a", Encoding.UTF8.GetBytes("owner"), 1, 0, 1000, 0, 0, 0, 0, 0, 1, 0, (int)LockState.Locked)]));
         Assert.False(backend.StoreDurabilityFloors([(1, 10L)]));
         Assert.False(backend.RemoveAllDurabilityFloors());
-        Assert.False(backend.WriteStoreIdentity(PersistentStoreIdentity.Create("localhost:1")));
+        Assert.False(backend.WriteStoreIdentity(PersistentStoreIdentity.Create("localhost:1", NodeClock.System)));
     }
 
     // The keys with incompressible values, so their blocks stay raw, flushed to one table; the store is closed after.

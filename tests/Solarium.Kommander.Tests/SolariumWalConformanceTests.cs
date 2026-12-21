@@ -11,15 +11,10 @@ public sealed class SolariumWalConformanceTests : WalConformanceTests
     // One pass advances the compaction floor over every row below the checkpoint, as RocksDbWAL does.
     protected override bool CapBoundsRemoval => false;
 
+    // The suite deletes the directory after the test closed the WAL; the cleanup runs while it is still open.
     protected override IWAL CreateWal(out Action cleanup)
     {
-        string path = Path.Combine(Path.GetTempPath(), "solarium-kommander-" + Guid.NewGuid().ToString("N"));
-        cleanup = () =>
-        {
-            if (Directory.Exists(path))
-                Directory.Delete(path, recursive: true);
-        };
-
-        return new SolariumWAL(path, "wal", NullLogger<IRaft>.Instance, syncWrites: false);
+        cleanup = static () => { };
+        return new SolariumWAL(CreateTempDirectory("solarium-kommander"), "wal", NullLogger<IRaft>.Instance, syncWrites: false);
     }
 }

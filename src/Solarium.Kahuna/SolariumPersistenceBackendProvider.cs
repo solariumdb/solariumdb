@@ -1,5 +1,6 @@
 using Kahuna.Server.Persistence.Backend;
 using Kahuna.Server.Persistence.Providers;
+using Kahuna.Server.Time;
 using Microsoft.Extensions.Logging;
 using Solarium.Storage;
 
@@ -62,7 +63,7 @@ public sealed class SolariumPersistenceBackendProvider : IPersistenceBackendProv
         IStorageEnvironment chosen = environment ?? SolariumExtensionOptions.Environment(context.ExtensionOptions);
         return new SolariumPersistenceBackend(context.StoragePath, context.StorageRevision, context.Logger, chosen,
             context.Configuration.StorageCompactionRateBytesPerSec, context.Configuration.StorageMaxBackgroundCompactions,
-            blockCache: shared?.Cache, writeBufferManager: shared?.WriteBufferManager);
+            blockCache: shared?.Cache, writeBufferManager: shared?.WriteBufferManager, clock: context.Configuration.Clock);
     }
 
     /// <inheritdoc />
@@ -71,7 +72,12 @@ public sealed class SolariumPersistenceBackendProvider : IPersistenceBackendProv
     /// provider was given one. The environment changes only how the files are read and written, not what they hold.
     /// </remarks>
     public IPersistenceBackend OpenAt(string directory, string revision, ILogger logger) =>
-        new SolariumPersistenceBackend(directory, revision, logger, environment ?? DefaultStorageEnvironment.Instance);
+        OpenAt(directory, revision, logger, NodeClock.System);
+
+    /// <inheritdoc />
+    /// <remarks>As <see cref="OpenAt(string, string, ILogger)"/>, with the store on the node's clock.</remarks>
+    public IPersistenceBackend OpenAt(string directory, string revision, ILogger logger, NodeClock clock) =>
+        new SolariumPersistenceBackend(directory, revision, logger, environment ?? DefaultStorageEnvironment.Instance, clock: clock);
 
     /// <inheritdoc />
     /// <remarks>An empty revision opens the root itself, as the RocksDB backend does.</remarks>

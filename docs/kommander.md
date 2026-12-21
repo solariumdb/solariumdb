@@ -1,6 +1,6 @@
 # Solarium.Kommander
 
-`Solarium.Kommander` is a [Kommander](https://github.com/kahunakv/kommander) write-ahead log on Solarium. `SolariumWAL` implements Kommander's `IWAL`, and you pass it to `RaftManager` in place of `RocksDbWAL`. It targets Kommander 1.16.0 on .NET 10 and .NET 11.
+`Solarium.Kommander` is a [Kommander](https://github.com/kahunakv/kommander) write-ahead log on Solarium. `SolariumWAL` implements Kommander's `IWAL`, and you pass it to `RaftManager` in place of `RocksDbWAL`. It targets Kommander 1.16.14 on .NET 10 and .NET 11.
 
 ```csharp
 using Kommander;
@@ -24,7 +24,7 @@ With `syncWrites: false`, a write survives a process crash but not a power loss.
 
 ## Compatibility with RocksDbWAL
 
-`SolariumWAL` is a port of Kommander's `RocksDbWAL` (release 1.11.3, with the storage-damage contract of 1.13.1 and `SerializesSyncedWrites` of 1.15.6). The rows and keys are the same bytes.
+`SolariumWAL` is a port of Kommander's `RocksDbWAL` (release 1.11.3, with the storage-damage contract of 1.13.1, `SerializesSyncedWrites` of 1.15.6, and the checkpoint rule over unresolved rows, `GetTermAndTimeAt` and the HLC floor delete of 1.16.14). The rows and keys are the same bytes.
 
 | Part | Layout |
 | --- | --- |
@@ -61,6 +61,27 @@ All members are safe to call from any thread. Appends hold a shared lock and ove
 `SerializesSyncedWrites` is true when `syncWrites` is on, as for `RocksDbWAL`. A synced write that arrives during a flush waits for that flush, and then shares the next one. Kommander's WAL scheduler therefore holds the next synced write until the partitions of the write in progress return. With `syncWrites: false`, the value is false.
 
 A write with commit markers also locks each partition that it commits, in partition order. The lock covers the read of the commit frontier and the write of the new one, which means that the frontier cannot move back. A partition delete takes the same lock. Appends without commit markers do not wait for it.
+
+A committed checkpoint raises the last checkpoint to the highest checkpoint row whose prefix is present and resolved: each id from the last checkpoint up to that row has a row, and the row is committed or rolled back (see [Checkpoints](#checkpoints)). The check runs under the exclusive lock. The commit frontier proves the rows that it passed since the WAL was opened, and the checkpoint rows among them, so the check reads only the other rows of the interval. These are usually the few rows above the frontier.
+
+After each of these events, the check reads the rows between the last checkpoint and the frontier of that moment, until the last checkpoint rises above them. Usually the next checkpoint does that.
+
+- The open: nothing on disk tells how the frontier got where it is.
+- A row written at or below the frontier that the frontier cannot account for: a `ProposedCheckpoint` row, or a row that replaces the highest checkpoint row that the frontier passed.
+- A write that fails. Its batch can land although the write reports a failure.
+- A truncation that lowers the last checkpoint, the compaction floor or the frontier, a snapshot boundary that truncates the rows above it or lowers the compaction floor, a repair that lowers the last checkpoint, and a partition delete.
+
+## Checkpoints
+
+The last checkpoint certifies its whole prefix as committed or compacted. The restore moves the commit index to it, and compaction deletes the rows below it. A follower that lost the commit marker of a row holds that row as `Proposed`. A last checkpoint above that row would make the next restart skip the row, and the leader would not send it again. So the rule is the rule of Kommander's stores:
+
+- A committed checkpoint raises the last checkpoint only over rows that are present and resolved. A `Proposed` row at or below the commit frontier counts as committed. A `ProposedCheckpoint` row never does.
+- The last checkpoint goes to the highest checkpoint row before the first absent or unresolved id. An application with a row always in flight thus has a last checkpoint one checkpoint behind, and compaction still follows. When the new checkpoint itself stays above the last checkpoint, the WAL logs a warning that names the id that stopped it.
+- `CertifyResolvedThrough(partition, index)` records that the Raft layer knows the entries through `index` are committed, whatever their rows say. The check then passes an unresolved row at or below `index`, but not an absent id. The certificate is in memory only. A truncation lowers it to the cut, a truncating snapshot boundary lowers it to the boundary, and a partition delete removes it.
+- `RepairLastCheckpoint(partition, certifiedThrough)` lowers a last checkpoint that an earlier release raised over an unresolved row. Kommander calls it at the restore. It returns the last checkpoint that the WAL keeps. An installed snapshot boundary is a checkpoint row without a timestamp, and the repair trusts it.
+- `InstallSnapshotBoundary` deletes the unresolved rows between the commit frontier and the boundary, since the snapshot covers those entries.
+
+`DeletePartitionWAL` also deletes the partition's HLC floor and keeps its hard state. A floor without rows would move the node clock ahead when the node hosts the partition again. The hard state stays so that the node does not vote twice in one term. `GetTermAndTimeAt` reads the term and the HLC time of one entry, with the same compaction-floor rule as `GetTermAt`.
 
 ## After a storage failure
 
@@ -143,6 +164,7 @@ Each open `SolariumWAL` publishes one untagged measurement per gauge until `Disp
 - **Deleted WAL file.** The open throws a corruption exception, since Solarium's manifest lists all live WAL files. `RocksDbWAL` opens on its tables alone and finds the loss through its sync ledger.
 - **Ledger binding at open.** `SolariumWAL` binds its ledger at the sequence of a synced canary write. `RocksDbWAL` uses the latest sequence. With `syncWrites` off, a power loss right after its open reads as lost synced writes.
 - **Fail-stop reason.** After a compaction met damage, `GetFailStopReason` includes the wrapped failures, which name the table and the offset. `RocksDbWAL` gives the status text.
+- **Checkpoint check.** `RocksDbWAL` reads all the rows since the last checkpoint while it holds the exclusive lock. `SolariumWAL` uses the commit frontier, and reads only the rows that the frontier does not prove (see [Concurrency](#concurrency)). Both move the last checkpoint to the same row, and the warning for a withheld checkpoint names the same id, as of Kommander 1.16.14.
 - **WAL file after a flush.** A new file starts at the first write after the flush.
 
 ## Tests
@@ -152,6 +174,7 @@ Each open `SolariumWAL` publishes one untagged measurement per gauge until `Disp
 | Tests | What they check |
 | --- | --- |
 | `WalCrashTests` | Crashes at random storage operations of a random Kommander workload. A second WAL that does not crash is the oracle. The reopened WAL must match it after one operation, at or past the last one that had to survive. |
+| `CheckpointPrefixTests` | A checkpoint does not read the committed rows of its prefix, and never certifies an id without a row. A random mix of commits, gaps, truncations, boundaries, compactions and reopens is compared with a check that reads all the rows. |
 | `LostSyncedWriteTests` | Cut, deleted and erased files give a verdict, and it is persisted and reconciled. Torn unsynced records and other benign states do not. |
 | `SyncLedgerAttestationTests` | A group of sixteen writers costs at most one ledger flush. |
 | `StorageDamageTests` | The flush of a vote, the watermark on all its paths, and the fail-stop. |

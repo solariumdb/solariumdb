@@ -9,8 +9,9 @@ namespace Solarium.Kommander.Tests;
 /// once its leader sends it a snapshot. The boundary deletes the suffix above it row by row, and the
 /// commit-frontier walk, the checkpoint check and the max-log read must still decide correctly
 /// around that run of deletes. Ported from Kommander's <c>TestSnapshotInstallTombstoneRun</c> at
-/// commit 1bee500, without its counts of skipped tombstones: RocksDB's perf context has no
-/// equivalent in Solarium, so these tests check what the probes decide, not how far they read.
+/// commit 1bee500, with its change at 1ebe7d0, without its counts of skipped tombstones: RocksDB's
+/// perf context has no equivalent in Solarium, so these tests check what the probes decide, not
+/// how far they read.
 /// </summary>
 public sealed class TombstoneRunTests : IDisposable
 {
@@ -75,7 +76,8 @@ public sealed class TombstoneRunTests : IDisposable
         using EnvironmentScope scope = Environments.Create(environment);
         using SolariumWAL wal = SeedAndInstall(scope);
 
-        Assert.Equal(RaftOperationStatus.Success, wal.Write([(Partition, Rows(Boundary + 1, Boundary + 4, RaftLogType.Proposed))]));
+        // Committed rows: a Proposed row below the checkpoint would hold it back.
+        Assert.Equal(RaftOperationStatus.Success, wal.Write([(Partition, Rows(Boundary + 1, Boundary + 4, RaftLogType.Committed))]));
         Assert.Equal(RaftOperationStatus.Success, wal.Write([(Partition, [Row(Boundary + 5, RaftLogType.CommittedCheckpoint)])]));
 
         Assert.Equal(Boundary + 5, wal.GetLastCheckpoint(Partition));

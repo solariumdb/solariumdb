@@ -1,8 +1,11 @@
 // Ported from Kommander's RocksDbWAL (https://github.com/kahunakv/kommander, Kommander/WAL/RocksDbWAL.cs at
-// commit 1bee500, its storage-damage contract at commit e2763bc, and SerializesSyncedWrites at commit 884f39c,
-// which set 1.15.6), MIT License, Copyright (c) 2025 Andres Gutierrez. The key layout, the row encoding, the
-// metadata keys, the commit frontier, the compaction floor, the acknowledged-presence watermark, the fail-stop on
-// corruption and the two ledgers are the same; each RocksDB call is replaced by its Solarium equivalent.
+// commit 1bee500, its storage-damage contract at commit e2763bc, SerializesSyncedWrites at commit 884f39c, which
+// set 1.15.6, GetTermAndTimeAt at commit 4c91c71, the checkpoint rule over unresolved rows with
+// CertifyResolvedThrough and RepairLastCheckpoint at commit 1ebe7d0, and the HLC floor removal of
+// DeletePartitionWAL at commit d6295b2; the file is the same at 9fb2d7c, which set 1.16.14), MIT License,
+// Copyright (c) 2025 Andres Gutierrez. The key layout, the row encoding, the metadata keys, the commit frontier,
+// the compaction floor, the acknowledged-presence watermark, the fail-stop on corruption and the two ledgers are
+// the same; each RocksDB call is replaced by its Solarium equivalent.
 
 using System.Buffers;
 using System.Collections.Concurrent;
@@ -12,6 +15,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using Kommander;
 using Kommander.Data;
+using Kommander.Logging;
 using Kommander.Time;
 using Kommander.WAL;
 using Microsoft.Extensions.Logging;
@@ -115,6 +119,25 @@ public sealed class SolariumWAL : IWAL
     private readonly ConcurrentDictionary<int, long> _commitFrontierCache = new();
     private readonly ConcurrentDictionary<int, long> _compactionFloorCache = new();
 
+    // Per partition, what the commit frontier proves about the rows below it, so that the check of a checkpoint
+    // need not read them (see ProvenRows). The first advance since the open records the frontier it started
+    // from, because an advance reads each row it passes, and passes an absent id only at or below the last
+    // checkpoint. A row that lands at or below the frontier updates the record or removes it. The paths that
+    // lower the last checkpoint, the compaction floor or the frontier remove it, since an absent id that the
+    // frontier passed can then lie above the last checkpoint. They remove it before their batch: a batch can
+    // land and still report a failure (the sync ledger), and the retry then finds nothing left to lower. A
+    // write that reports a failure removes the record of each of its partitions for the same reason. A reopen
+    // clears it, since nothing on disk says how a persisted frontier got where it is. Absent means that the
+    // frontier proves nothing, which only costs reads. Changed under the partition's frontier lock; read under
+    // the exclusive write guard, where no write runs. Like the frontier's own probes, it relies on one writer
+    // at a time for the rows of a partition, which Kommander's WAL scheduler gives.
+    private readonly ConcurrentDictionary<int, ProvenRows> _frontierProvenRows = new();
+
+    // The ids that the Raft layer certified as committed whatever their stored type says, per partition (see
+    // CertifyResolvedThrough). In memory only: each restore asks the application again. Read under the
+    // exclusive write guard (checkpoint batches); written under either side.
+    private readonly ConcurrentDictionary<int, long> _resolvedThrough = new();
+
     // One lock for each partition's commit frontier. An advance reads the frontier, probes the rows
     // above it, and puts the new value with an unconditional write; two that overlap under the shared
     // write guard could land in the opposite order and leave the lower value on disk, which reads an
@@ -158,6 +181,7 @@ public sealed class SolariumWAL : IWAL
     private long _shardBytesSinceMetadataFlush;
     private long _markerHeadersPrefetched;
     private long _commitMarkersAbsorbed;
+    private long _checkpointIdsLookedUp;
     private Exception? _lastStorageFailure;
     private long _lastProbeTicks;
     private int _failureStreak;
@@ -320,6 +344,9 @@ public sealed class SolariumWAL : IWAL
     /// <summary>For tests: the marker target headers read through the batched prefetch of the append path.</summary>
     internal long MarkerHeadersPrefetched => Interlocked.Read(ref _markerHeadersPrefetched);
 
+    /// <summary>For tests: the ids that the checks of checkpoints read one by one, because the commit frontier did not prove their rows.</summary>
+    internal long CheckpointIdsLookedUp => Interlocked.Read(ref _checkpointIdsLookedUp);
+
     /// <summary>For tests: the reopens that recovery performed.</summary>
     internal int EngineReopenCount { get; private set; }
 
@@ -433,6 +460,30 @@ public sealed class SolariumWAL : IWAL
 
             // In place: a copy of the row would copy its payload, which can be megabytes, for one varint near its front.
             return _db.TryGet(key, ReadTermFromWire, out long term, Shard(partitionId)) ? term : -1;
+        }
+        catch (Exception e) when (LatchIfCorruption(e))
+        {
+            throw;
+        }
+    }
+
+    /// <inheritdoc/>
+    /// <remarks>
+    /// The same key, compaction-floor rule and corruption latch as <see cref="GetTermAt"/>. The term and the time are
+    /// read in place, so the lookup does not copy the payload. The restore calls it once for each partition that it
+    /// narrows, so its cost is one point read.
+    /// </remarks>
+    public (long Term, HLCTimestamp Time) GetTermAndTimeAt(int partitionId, long logIndex)
+    {
+        try
+        {
+            using EngineLease lease = AcquireEngine();
+            if (logIndex < GetCompactionFloor(partitionId))
+                return (-1, HLCTimestamp.Zero);
+
+            Span<byte> key = stackalloc byte[LogKeyWidth];
+            BuildLogKey(key, partitionId, logIndex);
+            return _db.TryGet(key, ReadTermAndTimeFromWire, out (long Term, HLCTimestamp Time) entry, Shard(partitionId)) ? entry : (-1, HLCTimestamp.Zero);
         }
         catch (Exception e) when (LatchIfCorruption(e))
         {
@@ -830,6 +881,12 @@ public sealed class SolariumWAL : IWAL
         // instead of probing the volume of a closed WAL. The other write paths filter it the same way.
         catch (Exception e) when (e is not ObjectDisposedException)
         {
+            // The batch can have landed although the write failed (the sync ledger), and then the rows it put at
+            // or below a frontier went unrecorded.
+            foreach ((int partitionId, List<RaftLog> _) in logs)
+                lock (FrontierLock(partitionId))
+                    _frontierProvenRows.TryRemove(partitionId, out _);
+
             _logger.LogError("Error during write: {Message}\n{StackTrace}", e.Message, e.StackTrace);
             NoteStorageFailure(e);
             return RaftOperationStatus.Errored;
@@ -842,22 +899,20 @@ public sealed class SolariumWAL : IWAL
         ColumnFamily family = Shard(partitionId);
         if (log.Type == RaftLogType.CommittedCheckpoint)
         {
-            // The row and the last-checkpoint id land in one batch. The id only rises, and only over a
-            // prefix that is present here: a checkpoint broadcast over a replication gap lands as a plain
-            // row, because the id certifies its whole prefix as applied and compactable.
-            long currentFloor = GetLastCheckpointFromMeta(partitionId);
-            long newCheckpoint = Math.Max(currentFloor, log.Id);
+            // The row and the last-checkpoint id land in one batch. The id only rises, and only over ids that
+            // are present and resolved here: a checkpoint broadcast over a replication gap, or over a row whose
+            // commit marker this node lost, lands as a plain row, because the id certifies its whole prefix as
+            // committed and compactable.
+            long currentCheckpoint = GetLastCheckpointFromMeta(partitionId);
             WriteBatch checkpointBatch = new();
             PutLogToBatch(checkpointBatch, partitionId, log, family);
-            if (newCheckpoint > currentFloor)
-            {
-                if (VerifyCheckpointPrefixPresent(partitionId, family, currentFloor, log.Id, stagedIds: null, stagedSingleId: log.Id, out long firstMissing))
-                    PutLastCheckpointToBatch(checkpointBatch, partitionId, newCheckpoint);
-                else
-                    LogWithheldCheckpoint(partitionId, log.Id, currentFloor, firstMissing);
-            }
+            if (log.Id > currentCheckpoint)
+                StageLastCheckpointAdvance(
+                    checkpointBatch, partitionId, family, currentCheckpoint, log.Id, GetCommitFrontier(partitionId),
+                    new Dictionary<long, RaftLogType> { [log.Id] = log.Type });
 
             WriteAttested(checkpointBatch, options);
+            NoteRowLanded(partitionId, log.Id, log.Type);
             RaiseMaxLogCache(partitionId, log.Id);
             return RaftOperationStatus.Success;
         }
@@ -872,12 +927,13 @@ public sealed class SolariumWAL : IWAL
                 if (log.Id <= frontier)
                     return RaftOperationStatus.Success;
 
-                (long advanced, bool absorbed) = TryAdvanceFrontierFor(partitionId, family, frontier, log, stagedProposed: null, stagedResolved: null);
+                long passedCheckpoint = -1;
+                (long advanced, bool absorbed) = TryAdvanceFrontierFor(partitionId, family, frontier, log, stagedRows: null, ref passedCheckpoint);
                 if (absorbed)
                 {
                     // The commit is one small metadata put instead of a rewrite of the full row.
                     PutAttested(CommitFrontierKey(partitionId), Utf8(advanced), _metadata, options);
-                    RaiseCommitFrontierCache(partitionId, advanced);
+                    NoteFrontierAdvance(partitionId, frontier, advanced, passedCheckpoint);
                     Interlocked.Increment(ref _commitMarkersAbsorbed);
                     return RaftOperationStatus.Success;
                 }
@@ -885,11 +941,12 @@ public sealed class SolariumWAL : IWAL
                 if (advanced > frontier)
                 {
                     // A partial catch-up: the marker writes its full row, and the certified advance lands with it.
+                    // The row stands above the new frontier, so the frontier proves nothing about it.
                     WriteBatch commitBatch = new();
                     PutLogToBatch(commitBatch, partitionId, log, family);
                     PutCommitFrontierToBatch(commitBatch, partitionId, advanced);
                     WriteAttested(commitBatch, options);
-                    RaiseCommitFrontierCache(partitionId, advanced);
+                    NoteFrontierAdvance(partitionId, frontier, advanced, passedCheckpoint);
                     RaiseMaxLogCache(partitionId, log.Id);
                     return RaftOperationStatus.Success;
                 }
@@ -912,6 +969,7 @@ public sealed class SolariumWAL : IWAL
                 ArrayPool<byte>.Shared.Return(rented);
         }
 
+        NoteRowLanded(partitionId, log.Id, log.Type);
         NoteShardBytesWritten(size);
         RaiseMaxLogCache(partitionId, log.Id);
         return RaftOperationStatus.Success;
@@ -957,9 +1015,11 @@ public sealed class SolariumWAL : IWAL
         Dictionary<ColumnFamily, Dictionary<int, List<RaftLog>>> plan = new();
         Dictionary<int, long> checkpointMaxByPartition = new();
 
-        // The ids staged per checkpoint partition: the prefix check reads the family, which cannot see
-        // rows still in the batch. Only on the exclusive checkpoint path, to keep appends allocation-free.
-        Dictionary<int, HashSet<long>>? stagedIdsByPartition = exclusive ? new() : null;
+        // The type of each entry per checkpoint partition, the last one of an id winning as it does in the
+        // batch: the prefix check reads the family, which cannot see rows still in the batch. As in
+        // RocksDbWAL, a commit marker counts too, although it stages no row when the frontier absorbs it.
+        // Only on the exclusive checkpoint path, to keep appends allocation-free.
+        Dictionary<int, Dictionary<long, RaftLogType>>? stagedTypesByPartition = exclusive ? new() : null;
         HashSet<List<RaftLog>>? ownedLists = null;
         foreach ((int partitionId, List<RaftLog> entries) in logs)
         {
@@ -969,12 +1029,12 @@ public sealed class SolariumWAL : IWAL
                 if (entry.Type == RaftLogType.CommittedCheckpoint && entry.Id > checkpointMaxByPartition.GetValueOrDefault(partitionId, -1))
                     checkpointMaxByPartition[partitionId] = entry.Id;
 
-                if (stagedIdsByPartition is not null)
+                if (stagedTypesByPartition is not null)
                 {
-                    if (!stagedIdsByPartition.TryGetValue(partitionId, out HashSet<long>? staged))
-                        stagedIdsByPartition[partitionId] = staged = [];
+                    if (!stagedTypesByPartition.TryGetValue(partitionId, out Dictionary<long, RaftLogType>? staged))
+                        stagedTypesByPartition[partitionId] = staged = [];
 
-                    staged.Add(entry.Id);
+                    staged[entry.Id] = entry.Type;
                 }
             }
 
@@ -1004,6 +1064,7 @@ public sealed class SolariumWAL : IWAL
         WriteBatch batch = new();
         Dictionary<int, long>? frontierAdvances = null;
         Dictionary<int, long>? stagedMaxByPartition = null;
+        List<LandedRows>? landed = null;
         long markersAbsorbed = 0;
         long shardBytes = 0;
         foreach ((ColumnFamily family, Dictionary<int, List<RaftLog>> perPartition) in plan)
@@ -1012,11 +1073,12 @@ public sealed class SolariumWAL : IWAL
             {
                 long frontier = GetCommitFrontier(partitionId);
                 long pendingFrontier = frontier;
+                long passedCheckpoint = -1;
+                long lowestStaged = long.MaxValue;
 
-                // Rows staged in this batch, by resolution: the probes read the family, which cannot see
-                // them. A later staging of the same id replaces its membership, as the last put wins.
-                HashSet<long>? stagedProposed = null;
-                HashSet<long>? stagedResolved = null;
+                // Rows staged in this batch, with their types: the probes read the family, which cannot see
+                // them. A later staging of the same id replaces its type, as the last put wins.
+                Dictionary<long, RaftLogType>? stagedRows = null;
                 using MarkerHeaderPrefetch? prefetched = PrefetchMarkerHeaders(partitionId, family, entries, frontier);
                 foreach (RaftLog log in entries)
                 {
@@ -1025,7 +1087,7 @@ public sealed class SolariumWAL : IWAL
                         if (log.Id <= pendingFrontier)
                             continue;
 
-                        (long advanced, bool absorbed) = TryAdvanceFrontierFor(partitionId, family, pendingFrontier, log, stagedProposed, stagedResolved, prefetched);
+                        (long advanced, bool absorbed) = TryAdvanceFrontierFor(partitionId, family, pendingFrontier, log, stagedRows, ref passedCheckpoint, prefetched);
                         pendingFrontier = advanced;
                         if (absorbed)
                         {
@@ -1039,37 +1101,35 @@ public sealed class SolariumWAL : IWAL
                     if (log.Id > stagedMaxByPartition.GetValueOrDefault(partitionId, -1))
                         stagedMaxByPartition[partitionId] = log.Id;
 
-                    if (log.Type is RaftLogType.Proposed or RaftLogType.ProposedCheckpoint)
-                    {
-                        (stagedProposed ??= []).Add(log.Id);
-                        stagedResolved?.Remove(log.Id);
-                    }
-                    else
-                    {
-                        (stagedResolved ??= []).Add(log.Id);
-                        stagedProposed?.Remove(log.Id);
-                    }
+                    (stagedRows ??= [])[log.Id] = log.Type;
+                    lowestStaged = Math.Min(lowestStaged, log.Id);
                 }
 
                 if (pendingFrontier > frontier)
                     (frontierAdvances ??= new())[partitionId] = pendingFrontier;
+
+                // An advance, or a row put at or below the frontier, changes what the frontier proves.
+                if (pendingFrontier > frontier || lowestStaged <= frontier)
+                    (landed ??= []).Add(new LandedRows(partitionId, frontier, pendingFrontier, passedCheckpoint, stagedRows));
             }
         }
 
-        // The last-checkpoint id of each partition that committed a checkpoint lands with its rows, only
-        // rises, and is withheld over a gap; a later checkpoint advances it once backfill closes the gap.
+        // The last-checkpoint id of each partition that committed a checkpoint lands with its rows, and only
+        // rises: to the highest checkpoint row whose prefix is present and resolved here. A later checkpoint
+        // advances it further once backfill closes a gap or a lost commit marker arrives.
         foreach ((int partitionId, long batchMaxCheckpoint) in checkpointMaxByPartition)
         {
-            long currentFloor = GetLastCheckpointFromMeta(partitionId);
-            if (batchMaxCheckpoint <= currentFloor)
+            long currentCheckpoint = GetLastCheckpointFromMeta(partitionId);
+            if (batchMaxCheckpoint <= currentCheckpoint)
                 continue;
 
-            HashSet<long>? staged = null;
-            stagedIdsByPartition?.TryGetValue(partitionId, out staged);
-            if (VerifyCheckpointPrefixPresent(partitionId, Shard(partitionId), currentFloor, batchMaxCheckpoint, staged, stagedSingleId: -1, out long firstMissing))
-                PutLastCheckpointToBatch(batch, partitionId, batchMaxCheckpoint);
-            else
-                LogWithheldCheckpoint(partitionId, batchMaxCheckpoint, currentFloor, firstMissing);
+            // The frontier this batch is about to persist covers the markers it absorbed, which stage no row.
+            long frontier = frontierAdvances is not null && frontierAdvances.TryGetValue(partitionId, out long advanced)
+                ? advanced
+                : GetCommitFrontier(partitionId);
+
+            StageLastCheckpointAdvance(
+                batch, partitionId, Shard(partitionId), currentCheckpoint, batchMaxCheckpoint, frontier, stagedTypesByPartition![partitionId]);
         }
 
         if (frontierAdvances is not null)
@@ -1087,9 +1147,13 @@ public sealed class SolariumWAL : IWAL
         if (batch.Count > 0)
             WriteAttested(batch, options);
 
-        if (frontierAdvances is not null)
-            foreach ((int partitionId, long value) in frontierAdvances)
-                RaiseCommitFrontierCache(partitionId, value);
+        if (landed is not null)
+            foreach (LandedRows rows in landed)
+            {
+                NoteFrontierAdvance(rows.PartitionId, rows.From, rows.To, rows.PassedCheckpoint);
+                if (rows.Rows is not null)
+                    NoteRowsLanded(rows.PartitionId, rows.Rows);
+            }
 
         if (acknowledgedPresence is not null)
             foreach ((int partitionId, long value) in acknowledgedPresence)
@@ -1103,13 +1167,6 @@ public sealed class SolariumWAL : IWAL
         Interlocked.Add(ref _commitMarkersAbsorbed, markersAbsorbed);
         NoteShardBytesWritten(shardBytes);
         return RaftOperationStatus.Success;
-    }
-
-    private void LogWithheldCheckpoint(int partitionId, long checkpointId, long floor, long firstMissing)
-    {
-        _logger.LogWarning(
-            "Withholding last-checkpoint advance for partition {Partition}: checkpoint {CheckpointId} landed over a gap (floor {Floor}, first missing id {MissingId}); the floor advances when a later checkpoint finds the gap backfilled",
-            partitionId, checkpointId, floor, firstMissing);
     }
 
     private static bool ContainsCommittedCheckpoint(List<(int, List<RaftLog>)> logs)
@@ -1215,22 +1272,27 @@ public sealed class SolariumWAL : IWAL
 
             // The metadata goes too: a stale floor, frontier or checkpoint would hide or certify the rows a
             // reused partition id writes from low ids again, and a stale watermark would make its next
-            // occupant restore as a loss.
+            // occupant restore as a loss. The HLC floor goes for the same reason: over an empty log the
+            // restore merges it, and the node clock jumps up to 10 s ahead (see IWAL.DeletePartitionWAL).
+            // The hard state stays, so that a node that hosts the partition again does not vote twice in a term.
             batch.Delete(LastCheckpointKey(partitionId), _metadata);
             batch.Delete(CommitFrontierKey(partitionId), _metadata);
             batch.Delete(CompactionFloorKey(partitionId), _metadata);
             batch.Delete(AckedPresenceKey(partitionId), _metadata);
             batch.Delete(Encoding.UTF8.GetBytes(ReconciledKey(partitionId)), _metadata);
+            batch.Delete(Encoding.UTF8.GetBytes(HlcFloorKey(partitionId)), _metadata);
 
             // An advance that read the old frontier must not put it back after the delete.
             lock (FrontierLock(partitionId))
             {
+                _frontierProvenRows.TryRemove(partitionId, out _);
                 WriteAttested(batch, _writeOptions);
                 _compactionFloorCache.TryRemove(partitionId, out _);
                 _commitFrontierCache.TryRemove(partitionId, out _);
                 _ackedPresenceCache.TryRemove(partitionId, out _);
             }
 
+            _resolvedThrough.TryRemove(partitionId, out _);
             InvalidateMaxLogCache(partitionId);
             return RaftOperationStatus.Success;
         }
@@ -1285,7 +1347,8 @@ public sealed class SolariumWAL : IWAL
                     PutAckedPresenceToBatch(batch, partitionId, clampedAck);
 
                 // A truncation that removes the recorded checkpoint records the surviving one, exactly.
-                if (staged > 0 && GetLastCheckpointFromMeta(partitionId) > afterLogId)
+                bool lowerCheckpoint = staged > 0 && GetLastCheckpointFromMeta(partitionId) > afterLogId;
+                if (lowerCheckpoint)
                 {
                     long surviving = ScanHighestCheckpointAtMost(partitionId, family, afterLogId);
                     if (surviving < 0)
@@ -1294,11 +1357,19 @@ public sealed class SolariumWAL : IWAL
                         PutLastCheckpointToBatch(batch, partitionId, surviving);
                 }
 
+                // The frontier may have passed absent ids that the old checkpoint certified and the surviving one
+                // does not, and a clamped frontier may stand below the rows the record counts.
+                if (lowerCheckpoint || clampFloor || clampFrontier)
+                    lock (FrontierLock(partitionId))
+                        _frontierProvenRows.TryRemove(partitionId, out _);
+
                 if (staged > 0 || clampFrontier || clampFloor || clampAck)
                     WriteAttested(batch, _writeOptions);
 
                 if (staged > 0)
                     InvalidateMaxLogCache(partitionId);
+
+                ClampResolvedThrough(partitionId, afterLogId);
 
                 // An exact set: truncation is the one path that lowers them, under the exclusive guard.
                 if (clampFrontier)
@@ -1437,6 +1508,27 @@ public sealed class SolariumWAL : IWAL
                     suffixTruncated = staged > 0;
                 }
 
+                // The snapshot replaces every row below the boundary that never resolved here, so they go: an
+                // unresolved row under a last checkpoint then only ever means a checkpoint that was raised wrongly
+                // (see RepairLastCheckpoint). Rows through the commit frontier are resolved, and no row stands above
+                // the partition's highest id: under the exclusive guard a known value is at or above every row that
+                // landed. Each id is a point read of the row's header in place, where an iterator would copy the
+                // payload of every row it passes. A scanned highest id is not cached here, so a batch that fails
+                // after it landed leaves no stale value behind.
+                long firstUnattested = Math.Max(GetCommitFrontier(partitionId) + 1, GetCompactionFloor(partitionId));
+                if (firstUnattested < snapshotIndex)
+                {
+                    long highest = _maxLogCache.TryGetValue(partitionId, out PartitionMaxLog? knownMax) ? Volatile.Read(ref knownMax.Value) : ScanMaxLogId(partitionId);
+                    long lastBelow = Math.Min(snapshotIndex - 1, highest);
+                    Span<byte> rowKey = stackalloc byte[LogKeyWidth];
+                    for (long id = firstUnattested; id <= lastBelow; id++)
+                    {
+                        BuildLogKey(rowKey, partitionId, id);
+                        if (_db.TryGet(rowKey, ReadRowHeader, out (bool Found, long Term, int Type) row, family) && CheckpointPrefixScan.IsUnresolved((RaftLogType)row.Type))
+                            batch.Delete(rowKey, family);
+                    }
+                }
+
                 // The checkpoint row at the boundary overwrites any entry there.
                 PutLogToBatch(batch, partitionId, new RaftLog { Id = snapshotIndex, Term = lastIncludedTerm, Type = RaftLogType.CommittedCheckpoint }, family);
 
@@ -1465,6 +1557,13 @@ public sealed class SolariumWAL : IWAL
                 if (setAck)
                     PutAckedPresenceToBatch(batch, partitionId, newAck);
 
+                // A truncating boundary can lower the last checkpoint and the frontier, and a lower floor uncovers
+                // compacted ids. The unresolved rows it deletes stand above the frontier, where the record proves
+                // nothing.
+                if (suffixTruncated || clampFloor)
+                    lock (FrontierLock(partitionId))
+                        _frontierProvenRows.TryRemove(partitionId, out _);
+
                 OnAfterBoundaryScanForTesting?.Invoke();
                 WriteAttested(batch, options);
 
@@ -1477,8 +1576,13 @@ public sealed class SolariumWAL : IWAL
                 if (setAck)
                     _ackedPresenceCache[partitionId] = newAck;
 
+                // With the suffix gone the boundary row is the partition's max, exactly, and a row written later
+                // above it is a new row; with the suffix kept, the boundary row can only raise a known max.
                 if (suffixTruncated)
+                {
                     SetMaxLogCache(partitionId, snapshotIndex);
+                    ClampResolvedThrough(partitionId, snapshotIndex);
+                }
                 else
                     RaiseMaxLogCache(partitionId, snapshotIndex);
 
@@ -1632,10 +1736,12 @@ public sealed class SolariumWAL : IWAL
     // How far the frontier may advance for the marker log, walking up from pendingFrontier. Absorbed when
     // the walk reached the marker's id, which then needs no row. The walk passes an id only on evidence
     // that keeps every read the same: a present (or staged) resolved row, or an absent id at or below the
-    // last checkpoint, which compaction removed after it was certified.
+    // last checkpoint, which compaction removed after it was certified. stagedRows holds the rows staged
+    // earlier in the same batch, with their types. passedCheckpoint rises to each checkpoint row above the
+    // last checkpoint that the walk reads on its way.
     private (long NewFrontier, bool Absorbed) TryAdvanceFrontierFor(
-        int partitionId, ColumnFamily family, long pendingFrontier, RaftLog log, HashSet<long>? stagedProposed, HashSet<long>? stagedResolved,
-        MarkerHeaderPrefetch? prefetched = null)
+        int partitionId, ColumnFamily family, long pendingFrontier, RaftLog log, Dictionary<long, RaftLogType>? stagedRows,
+        ref long passedCheckpoint, MarkerHeaderPrefetch? prefetched = null)
     {
         long target = log.Id;
         long advanced = pendingFrontier;
@@ -1655,14 +1761,14 @@ public sealed class SolariumWAL : IWAL
                 {
                     steps++;
                     long next = advanced + 1;
-                    if (stagedResolved is not null && stagedResolved.Contains(next))
+                    if (stagedRows is not null && stagedRows.TryGetValue(next, out RaftLogType stagedType))
                     {
+                        if (CheckpointPrefixScan.IsUnresolved(stagedType))
+                            return (advanced, false);
+
                         advanced = next;
                         continue;
                     }
-
-                    if (stagedProposed is not null && stagedProposed.Contains(next))
-                        return (advanced, false);
 
                     if (next <= certifiedFloor)
                     {
@@ -1696,6 +1802,9 @@ public sealed class SolariumWAL : IWAL
                     if (!found || !IsResolvedRowType(rowType))
                         return (advanced, false);
 
+                    if (rowType == (int)RaftLogType.CommittedCheckpoint)
+                        passedCheckpoint = Math.Max(passedCheckpoint, next);
+
                     advanced = next;
                 }
             }
@@ -1708,7 +1817,7 @@ public sealed class SolariumWAL : IWAL
                 return (advanced, false);
         }
 
-        if (stagedProposed is not null && stagedProposed.Contains(target))
+        if (stagedRows is not null && stagedRows.TryGetValue(target, out RaftLogType targetStaged) && CheckpointPrefixScan.IsUnresolved(targetStaged))
             return (target, true);
 
         (bool targetFound, long term, int targetType) = ProbeRowHeader(partitionId, family, target, prefetched);
@@ -1829,6 +1938,10 @@ public sealed class SolariumWAL : IWAL
 
     private static string ReconciledKey(int partitionId) => $"raft_reconciled_lost_synced_writes_p{partitionId}";
 
+    // The key of the HLC floor that IWAL.PersistHlcFloor stores through SetMetaData. Kommander keeps its own copy
+    // of the name internal, so this one must stay equal to it.
+    private static string HlcFloorKey(int partitionId) => $"raft_hlcfloor_p{partitionId}";
+
     private long GetLastCheckpointFromMeta(int partitionId) => ReadLong(LastCheckpointKey(partitionId), -1);
 
     private void PutLastCheckpointToBatch(WriteBatch batch, int partitionId, long value) => batch.Put(LastCheckpointKey(partitionId), Utf8(value), _metadata);
@@ -1846,8 +1959,73 @@ public sealed class SolariumWAL : IWAL
 
     private object FrontierLock(int partitionId) => _frontierLocks.GetOrAdd(partitionId, static _ => new object());
 
-    private void RaiseCommitFrontierCache(int partitionId, long value) =>
-        _commitFrontierCache.AddOrUpdate(partitionId, static (_, v) => v, static (_, old, v) => Math.Max(old, v), value);
+    // After a write landed that moved the frontier from the value it read to the value it put (equal when it did
+    // not move). passedCheckpoint is the highest checkpoint row the advance read on its way, or -1. Under the
+    // partition's frontier lock.
+    private void NoteFrontierAdvance(int partitionId, long from, long to, long passedCheckpoint)
+    {
+        if (to <= from)
+            return;
+
+        // Only the first advance records its start: the later ones continue from where the last one ended.
+        if (_frontierProvenRows.TryGetValue(partitionId, out ProvenRows proof))
+        {
+            if (passedCheckpoint > proof.HighestCheckpoint)
+                _frontierProvenRows[partitionId] = proof with { HighestCheckpoint = passedCheckpoint };
+        }
+        else
+            _frontierProvenRows[partitionId] = new ProvenRows(from, passedCheckpoint);
+
+        _commitFrontierCache.AddOrUpdate(partitionId, static (_, v) => v, static (_, old, v) => Math.Max(old, v), to);
+    }
+
+    // After a row landed outside a frontier advance. A row at or below the frontier changes what the frontier
+    // proves: a checkpoint row can be the new highest one, and any other type can replace the highest one or
+    // leave an unresolved row below the frontier. The common append lands above the frontier and only reads it.
+    private void NoteRowLanded(int partitionId, long id, RaftLogType type)
+    {
+        if (id > GetCommitFrontier(partitionId))
+            return;
+
+        lock (FrontierLock(partitionId))
+            if (_frontierProvenRows.TryGetValue(partitionId, out ProvenRows proof) && id > proof.Above)
+                NoteProvenRowReplaced(partitionId, proof, id, type);
+    }
+
+    // After a batch landed that put rows for the partition, with their types, and after its frontier advance
+    // was noted. The checkpoint rows go first, so that a row that replaces a lower highest checkpoint finds the
+    // record raised past it and does not remove it.
+    private void NoteRowsLanded(int partitionId, Dictionary<long, RaftLogType> rows)
+    {
+        lock (FrontierLock(partitionId))
+        {
+            long frontier = GetCommitFrontier(partitionId);
+            foreach ((long id, RaftLogType type) in rows)
+                if (type == RaftLogType.CommittedCheckpoint && id <= frontier && _frontierProvenRows.TryGetValue(partitionId, out ProvenRows proof) && id > proof.Above)
+                    NoteProvenRowReplaced(partitionId, proof, id, type);
+
+            foreach ((long id, RaftLogType type) in rows)
+                if (type != RaftLogType.CommittedCheckpoint && id <= frontier && _frontierProvenRows.TryGetValue(partitionId, out ProvenRows proof) && id > proof.Above)
+                    NoteProvenRowReplaced(partitionId, proof, id, type);
+        }
+    }
+
+    // A row of the given type landed at id, which the proof covers. Under the partition's frontier lock.
+    private void NoteProvenRowReplaced(int partitionId, ProvenRows proof, long id, RaftLogType type)
+    {
+        if (type == RaftLogType.CommittedCheckpoint)
+        {
+            if (id > proof.HighestCheckpoint)
+                _frontierProvenRows[partitionId] = proof with { HighestCheckpoint = id };
+
+            return;
+        }
+
+        // A ProposedCheckpoint row reads as unresolved even below the frontier, and a row that replaced the
+        // highest checkpoint leaves the next highest one unknown.
+        if (type == RaftLogType.ProposedCheckpoint || id == proof.HighestCheckpoint)
+            _frontierProvenRows.TryRemove(partitionId, out _);
+    }
 
     // Rows below the floor are logically deleted (0: nothing compacted).
     // The acknowledged-presence watermark (-1: none), loaded from the metadata family on first use. Under the lease.
@@ -1881,51 +2059,252 @@ public sealed class SolariumWAL : IWAL
 
     private static byte[] Utf8(long value) => Encoding.UTF8.GetBytes(value.ToString(CultureInfo.InvariantCulture));
 
-    // Whether every id in (floorExclusive, checkpointId] is present: in the family, staged in this batch,
-    // or certified by the existing floor. A floor of -1 anchors the scan at id 1, so a partition whose
-    // checkpoint metadata was truncated away withholds advances rather than certifying an unknown prefix.
-    private bool VerifyCheckpointPrefixPresent(
-        int partitionId, ColumnFamily family, long floorExclusive, long checkpointId, HashSet<long>? stagedIds, long stagedSingleId, out long firstMissing)
+    // Raises the persisted last checkpoint, in the batch, to the highest checkpoint row at or below checkpointId
+    // whose whole prefix is present and resolved here (see CheckpointPrefixScan), and logs a warning when
+    // checkpointId itself stays above it. commitFrontier is the frontier that holds once the batch lands: a
+    // Proposed row at or below it is committed. staged holds the type of each entry of the batch for the
+    // partition, which a read of the family cannot see. A current checkpoint of -1 anchors the walk at id 1, so a
+    // partition whose checkpoint metadata was truncated away withholds advances rather than certifying an unknown
+    // prefix. Under the exclusive write guard, so no append lands during the walk.
+    private void StageLastCheckpointAdvance(
+        WriteBatch batch, int partitionId, ColumnFamily family, long currentCheckpoint, long checkpointId, long commitFrontier,
+        Dictionary<long, RaftLogType> staged)
     {
-        firstMissing = -1;
-        long expected = Math.Max(floorExclusive, 0) + 1;
-        if (expected > checkpointId)
-            return true;
+        CheckpointPrefixScan scan = new(currentCheckpoint, _resolvedThrough.GetValueOrDefault(partitionId, -1));
 
         // Rows below the compaction floor are logically absent even while their file is on disk.
-        if (expected < GetCompactionFloor(partitionId))
+        if (scan.NextId >= GetCompactionFloor(partitionId))
+            WalkCheckpointPrefix(ref scan, partitionId, family, checkpointId, commitFrontier, staged);
+
+        if (scan.HighestCertified > currentCheckpoint)
+            PutLastCheckpointToBatch(batch, partitionId, scan.HighestCertified);
+
+        if (scan.NextId <= checkpointId)
+            _logger.LogWarnLastCheckpointWithheld(
+                partitionId, checkpointId, scan.NextId, scan.StopReason, Math.Max(scan.HighestCertified, currentCheckpoint));
+    }
+
+    // Feeds the scan the rows up to checkpointId. They are every row since the last checkpoint, which can be a
+    // million rows and more, and the caller holds the exclusive write guard, so the walk must not read them all:
+    // the rows that the commit frontier proves (see ProvenRows) pass without a read, and only the others are read.
+    // The proof is about the rows before the batch, so the batch's own rows in the proven span count too; when
+    // they leave the answer open, the span is read.
+    private void WalkCheckpointPrefix(
+        ref CheckpointPrefixScan scan, int partitionId, ColumnFamily family, long checkpointId, long commitFrontier,
+        Dictionary<long, RaftLogType> staged)
+    {
+        if (_frontierProvenRows.TryGetValue(partitionId, out ProvenRows proof))
         {
-            firstMissing = expected;
-            return false;
+            // The walk starts at the id after the last checkpoint, and the proof covers the ids above both its
+            // start and the last checkpoint, up to the frontier as it is before the batch.
+            long first = Math.Max(proof.Above + 1, scan.NextId);
+            long last = Math.Min(GetCommitFrontier(partitionId), checkpointId);
+            if (first <= last && TryGetProvenHighestCheckpoint(proof, first, last, staged, out long highest))
+            {
+                WalkRows(ref scan, partitionId, family, first - 1, commitFrontier, staged);
+                if (scan.NextId < first)
+                    return;
+
+                scan.PassProvenRows(last, highest);
+            }
         }
 
-        using Iterator iterator = NewBoundedIterator(family, partitionId, checkpointId + 1);
-        Span<byte> seekKey = stackalloc byte[LogKeyWidth];
-        BuildLogKey(seekKey, partitionId, expected);
-        iterator.Seek(seekKey);
-        while (expected <= checkpointId)
-        {
-            long present = iterator.Valid() && KeyBelongsToPartition(iterator.Key(), partitionId) ? ParseLogIdFromKey(iterator.Key()) : long.MaxValue;
-            if (present <= expected)
-            {
-                if (present == expected)
-                    expected++;
+        WalkRows(ref scan, partitionId, family, checkpointId, commitFrontier, staged);
+    }
 
-                iterator.Next();
-                continue;
-            }
-
-            if (expected == stagedSingleId || (stagedIds is not null && stagedIds.Contains(expected)))
-            {
-                expected++;
-                continue;
-            }
-
-            firstMissing = expected;
+    // The highest checkpoint row in [first, last], a span the proof covers, as the walk would see it with the
+    // batch's own rows. False when the batch's rows leave it open: a ProposedCheckpoint row, which would stop the
+    // walk unless the Raft layer certified it, or a row that replaces the highest checkpoint row with another type.
+    // A highest checkpoint row above last says nothing about the span either. A Proposed row there is no stop: the
+    // span lies at or below the frontier, where it reads as Committed.
+    private static bool TryGetProvenHighestCheckpoint(ProvenRows proof, long first, long last, Dictionary<long, RaftLogType> staged, out long highest)
+    {
+        highest = proof.HighestCheckpoint;
+        if (highest > last)
             return false;
+
+        long stagedHighest = -1;
+        bool highestReplaced = false;
+        foreach ((long id, RaftLogType type) in staged)
+        {
+            if (id < first || id > last)
+                continue;
+
+            if (type == RaftLogType.ProposedCheckpoint)
+                return false;
+
+            if (type == RaftLogType.CommittedCheckpoint)
+                stagedHighest = Math.Max(stagedHighest, id);
+            else if (id == highest)
+                highestReplaced = true;
         }
 
+        if (highestReplaced && stagedHighest < highest)
+            return false;
+
+        highest = Math.Max(highest, stagedHighest);
         return true;
+    }
+
+    // Feeds the scan the rows from its next id through last, each with the type it will have once the batch lands,
+    // until the scan refuses one. No cache fill: the rows are read once, and must not evict the tail's blocks.
+    private void WalkRows(
+        ref CheckpointPrefixScan scan, int partitionId, ColumnFamily family, long last, long commitFrontier, Dictionary<long, RaftLogType> staged)
+    {
+        long first = scan.NextId;
+        if (first > last)
+            return;
+
+        // Bounded at last: the step past the last row must not pay for whatever lies above it (after a truncating
+        // snapshot install, a run of point tombstones the length of the deleted suffix).
+        using Iterator iterator = NewBoundedIterator(family, partitionId, last + 1, fillCache: false);
+        Span<byte> seekKey = stackalloc byte[LogKeyWidth];
+        BuildLogKey(seekKey, partitionId, first);
+        iterator.Seek(seekKey);
+        try
+        {
+            while (scan.NextId <= last)
+            {
+                long expected = scan.NextId;
+                while (iterator.Valid() && KeyBelongsToPartition(iterator.Key(), partitionId) && ParseLogIdFromKey(iterator.Key()) < expected)
+                    iterator.Next();
+
+                bool stored = iterator.Valid() && KeyBelongsToPartition(iterator.Key(), partitionId) && ParseLogIdFromKey(iterator.Key()) == expected;
+
+                // A staged row replaces the stored one when the batch lands, so it answers first.
+                if (!staged.TryGetValue(expected, out RaftLogType type))
+                {
+                    if (!stored)
+                        return;
+
+                    ReadHeaderFromWire(iterator.Value(), out _, out _, out _, out int storedType);
+                    type = (RaftLogType)storedType;
+                }
+
+                if (type == RaftLogType.Proposed && expected <= commitFrontier)
+                    type = RaftLogType.Committed;
+
+                if (!scan.Visit(expected, type))
+                    return;
+            }
+        }
+        finally
+        {
+            Interlocked.Add(ref _checkpointIdsLookedUp, Math.Min(scan.NextId, last) - first + 1);
+        }
+    }
+
+    /// <inheritdoc/>
+    /// <remarks>Kept in memory, as in <c>RocksDbWAL</c>: a truncation lowers it, and a partition delete removes it.</remarks>
+    public void CertifyResolvedThrough(int partitionId, long logIndex) =>
+        _resolvedThrough.AddOrUpdate(partitionId, static (_, value) => value, static (_, current, value) => Math.Max(current, value), logIndex);
+
+    // Lowers the certified prefix to a truncation cut: a row written later at a truncated id is a new row. Under
+    // the exclusive write guard.
+    private void ClampResolvedThrough(int partitionId, long afterLogId)
+    {
+        if (_resolvedThrough.TryGetValue(partitionId, out long certified) && certified > afterLogId)
+            _resolvedThrough[partitionId] = afterLogId;
+    }
+
+    /// <inheritdoc/>
+    /// <remarks>
+    /// Rows at or below the persisted commit frontier are resolved by definition, and the frontier normally stands
+    /// at the last checkpoint, so the usual check reads no row at all.
+    /// </remarks>
+    public long RepairLastCheckpoint(int partitionId, long certifiedThrough)
+    {
+        // The usual answer, without the write guard. A fail-stopped WAL still answers it: the restore goes on to
+        // report the fail-stop itself.
+        try
+        {
+            using EngineLease readLease = AcquireEngine();
+            long recorded = GetLastCheckpointFromMeta(partitionId);
+            if (recorded <= 0 || Math.Max(GetCommitFrontier(partitionId), certifiedThrough) >= recorded - 1)
+                return recorded;
+        }
+        catch (Exception e) when (LatchIfCorruption(e))
+        {
+            throw;
+        }
+
+        try
+        {
+            using EngineLease lease = AcquireEngineForWrite();
+            _writeGuard.EnterWriteLock();
+            try
+            {
+                long lastCheckpoint = GetLastCheckpointFromMeta(partitionId);
+                long compactionFloor = GetCompactionFloor(partitionId);
+                long resolved = Math.Max(Math.Max(GetCommitFrontier(partitionId), compactionFloor - 1), certifiedThrough);
+                if (lastCheckpoint <= 0 || resolved >= lastCheckpoint - 1)
+                    return lastCheckpoint;
+
+                ColumnFamily family = Shard(partitionId);
+                long unresolved = -1;
+                long firstStored = -1;
+                long boundary = -1;
+                using (Iterator iterator = NewBoundedIterator(family, partitionId, lastCheckpoint + 1))
+                {
+                    Span<byte> seekKey = stackalloc byte[LogKeyWidth];
+                    BuildLogKey(seekKey, partitionId, Math.Max(compactionFloor, 0));
+                    iterator.Seek(seekKey);
+                    if (iterator.Valid() && KeyBelongsToPartition(iterator.Key(), partitionId))
+                        firstStored = ParseLogIdFromKey(iterator.Key());
+
+                    BuildLogKey(seekKey, partitionId, Math.Max(resolved + 1, 0));
+                    for (iterator.Seek(seekKey); iterator.Valid() && KeyBelongsToPartition(iterator.Key(), partitionId); iterator.Next())
+                    {
+                        long id = ParseLogIdFromKey(iterator.Key());
+                        ReadLogFromWire(iterator.Value(), out RaftLogWireView view);
+
+                        // An installed snapshot boundary covers every row below it: forget what was found.
+                        if (CheckpointPrefixScan.IsInstalledBoundary((RaftLogType)view.Type, view.TimePhysical, view.TimeCounter))
+                        {
+                            unresolved = -1;
+                            boundary = id;
+                        }
+                        else if (unresolved < 0 && CheckpointPrefixScan.IsUnresolved((RaftLogType)view.Type))
+                            unresolved = id;
+                    }
+                }
+
+                if (unresolved < 0)
+                    return lastCheckpoint;
+
+                // No checkpoint row is left below it: the compacted prefix is then all that is certified.
+                long repaired = Math.Max(boundary, ScanHighestCheckpointAtMost(partitionId, family, unresolved - 1));
+                if (repaired < 0)
+                    repaired = firstStored - 1;
+
+                if (repaired <= 0)
+                    repaired = -1;
+
+                WriteBatch batch = new();
+                if (repaired > 0)
+                    PutLastCheckpointToBatch(batch, partitionId, repaired);
+                else
+                    batch.Delete(LastCheckpointKey(partitionId), _metadata);
+
+                // The frontier may have passed absent ids that the old checkpoint certified and the repaired one does not.
+                lock (FrontierLock(partitionId))
+                    _frontierProvenRows.TryRemove(partitionId, out _);
+
+                WriteAttested(batch, _writeOptions);
+                _logger.LogWarnLastCheckpointRepaired(partitionId, lastCheckpoint, unresolved, repaired);
+                return repaired;
+            }
+            finally
+            {
+                _writeGuard.ExitWriteLock();
+            }
+        }
+        catch (Exception e) when (e is not ObjectDisposedException)
+        {
+            _logger.LogError("RepairLastCheckpoint({PartitionId}): {Message}", partitionId, e.Message);
+            NoteStorageFailure(e);
+            return GetLastCheckpoint(partitionId);
+        }
     }
 
     // The highest CommittedCheckpoint id at most upperIdInclusive, or -1: a reverse scan on the rare path
@@ -2165,6 +2544,49 @@ public sealed class SolariumWAL : IWAL
         }
 
         return 0;
+    }
+
+    // The term (field 3) and the time (fields 7 to 9), skipping the rest, the payload included. An absent field is
+    // 0, as proto3 omits it: the stored value of an entry written with a zero term or no time, such as a snapshot
+    // boundary row.
+    private static (long Term, HLCTimestamp Time) ReadTermAndTimeFromWire(ReadOnlySpan<byte> data)
+    {
+        long term = 0;
+        int timeNode = 0;
+        long timePhysical = 0;
+        uint timeCounter = 0;
+        int position = 0;
+        while (position < data.Length)
+        {
+            ulong tag = ReadVarint(data, ref position);
+            int field = (int)(tag >> 3);
+            int wireType = (int)(tag & 0x7);
+            if (wireType == 0)
+            {
+                ulong value = ReadVarint(data, ref position);
+                switch (field)
+                {
+                    case 3: term = (long)value; break;
+                    case 7: timeNode = (int)value; break;
+                    case 8: timePhysical = (long)value; break;
+                    case 9: timeCounter = (uint)value; break;
+                }
+
+                continue;
+            }
+
+            // An unknown wire type ends the read with what it found, as the term-only read does.
+            if (wireType == 1)
+                position += 8;
+            else if (wireType == 2)
+                SkipLengthDelimited(data, ref position);
+            else if (wireType == 5)
+                position += 4;
+            else
+                break;
+        }
+
+        return (term, new HLCTimestamp(timeNode, timePhysical, timeCounter));
     }
 
     // The scalar header fields (partition, id, term, type), skipping the length-delimited ones.
@@ -2590,6 +3012,7 @@ public sealed class SolariumWAL : IWAL
 
             // The caches describe the database being closed; the reopened one reloads them from metadata.
             _commitFrontierCache.Clear();
+            _frontierProvenRows.Clear();
             _compactionFloorCache.Clear();
             _ackedPresenceCache.Clear();
             _maxLogCache.Clear();
@@ -3010,6 +3433,7 @@ public sealed class SolariumWAL : IWAL
             PutAttested(CommitFrontierKey(partitionId), Utf8(value), _metadata, _writeOptions);
 
         _commitFrontierCache[partitionId] = Math.Max(value, 0);
+        _frontierProvenRows.TryRemove(partitionId, out _);
     }
 
     /// <summary>For tests: the live tables of the shard of <paramref name="partitionId"/>, with the id span and size of each.</summary>
@@ -3055,6 +3479,13 @@ public sealed class SolariumWAL : IWAL
             foreach (FileInfo file in new DirectoryInfo(_enginePath).EnumerateFiles("*.log", SearchOption.TopDirectoryOnly))
                 try
                 {
+                    // On Windows the enumeration takes the length from the directory entry, which NTFS updates only
+                    // when the file is closed, so the log being appended to, the one that grows, reads as 0 bytes.
+                    // Refresh reads the file's own attributes. Elsewhere the length is read from the file at first
+                    // use, so there is nothing to refresh.
+                    if (OperatingSystem.IsWindows())
+                        file.Refresh();
+
                     total += file.Length;
                 }
                 catch (IOException)
@@ -3163,6 +3594,23 @@ public sealed class SolariumWAL : IWAL
         /// <summary>Releases it.</summary>
         public void Dispose() => _guard.ExitReadLock();
     }
+
+    /// <summary>
+    /// What a partition's commit frontier F proves about the rows below it. Every id above both
+    /// <paramref name="Above"/> and the last checkpoint, up to F, has a row whose type, as a read returns it (a
+    /// <c>Proposed</c> row at or below F reads as <c>Committed</c>), is resolved. <paramref name="HighestCheckpoint"/>
+    /// is the highest of those ids whose row is a <c>CommittedCheckpoint</c>, or a value at or below
+    /// <paramref name="Above"/> or the last checkpoint when there is none.
+    /// </summary>
+    private readonly record struct ProvenRows(long Above, long HighestCheckpoint);
+
+    /// <summary>
+    /// What one partition's part of a batch did to its commit frontier, kept until the batch lands: the frontier
+    /// moved from <paramref name="From"/> to <paramref name="To"/> (equal when it did not move),
+    /// <paramref name="PassedCheckpoint"/> is the highest checkpoint row the advances read on their way (-1 for
+    /// none), and <paramref name="Rows"/> holds the rows the batch put, with their types.
+    /// </summary>
+    private readonly record struct LandedRows(int PartitionId, long From, long To, long PassedCheckpoint, Dictionary<long, RaftLogType>? Rows);
 
     /// <summary>One partition's cached highest physically present log id.</summary>
     private sealed class PartitionMaxLog(long value)

@@ -67,13 +67,14 @@ Solarium is young, and its on-disk format may change.
 | Resource limits | A rate limiter, `bytes_per_sync`, write stalls, a memtable budget that databases can share (`WriteBufferManager`), and a block cache. |
 | Monitoring | The RocksDB properties and live-file metadata that Kommander reads, and RocksDB statistics for the block cache hits and misses and for the reads of data blocks from table files. |
 | `Solarium.Kommander` | Passes Kommander's conformance suite and the behavior tests of its RocksDB backend, and implements its storage-damage contract. |
-| `Solarium.Kahuna` | Passes the behavior tests of Kahuna's RocksDB backend, and implements its storage-damage contract. |
+| `Solarium.Kahuna` | Passes the behavior tests of Kahuna's RocksDB backend, except those of the step over delete records in range scans, and implements its storage-damage contract. |
 
 These parts are not done yet.
 
 - A block cache that helps data blocks on stores larger than the cache. With `CacheDataBlocks` (off by default), reads are faster on a store that fits in the cache and slower on a store ten times its size.
 - Recovery in the engine after a WAL, flush or compaction failure. The database refuses writes until you reopen it. `SolariumWAL` and the Kahuna store reopen it themselves, except after corruption, where they fail-stop.
 - Subcompactions, which split one large merge across threads, and more than one flush thread.
+- In the Kahuna store, the step over delete records in range scans that Kahuna's RocksDB backend does since Kahuna 1.21. Scans return the same keys, but a range with many deleted keys reads one row for each of them.
 
 ## Documentation
 
