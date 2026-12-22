@@ -76,11 +76,12 @@ public sealed class SolariumDb : IDisposable
 
     // The WAL record of the batch that this thread writes. A writer encodes its batch into it before
     // it joins a group, and stays in Write until its group completes, so the leader reads it only
-    // while its writer waits, and a thread needs one at a time. A larger record gets an array of its
-    // own, so one large batch does not keep its memory on the thread.
+    // while its writer waits, and a thread needs one at a time. A larger record is in a buffer of
+    // _recordBuffers, so a large batch does not keep its memory on the thread.
     [ThreadStatic]
     private static byte[]? t_record;
     private const int MaxKeptRecord = 64 * 1024;
+    private readonly RecordBufferPool _recordBuffers;
     private readonly long _writerSpinTicks;        // Stopwatch ticks
     private readonly long _writerShortSpinTicks;   // Stopwatch ticks, at most _writerSpinTicks
     private readonly int _spinProbeInterval;       // 0: no probes
@@ -258,6 +259,10 @@ public sealed class SolariumDb : IDisposable
         _compactionStarting = options.CompactionStarting;
         _delayedWriteRate = options.DelayedWriteRate;
         _maxGroupBytes = options.MaxWriteBatchGroupSizeBytes;
+
+        // Twice the cap of a group, as the leader's own buffer (AppendGroup): a caller that cuts its
+        // batches at about the cap goes a little past it, and those records must not miss the pool.
+        _recordBuffers = new RecordBufferPool((int)Math.Min(2 * Math.Min(_maxGroupBytes, int.MaxValue), Array.MaxLength));
         _manifest = manifest;
         _byId = new ColumnFamily?[manifest.ColumnFamilies.Max(f => f.Id) + 1];
         _tableUnused = TableUnused;
@@ -992,6 +997,24 @@ public sealed class SolariumDb : IDisposable
 
         ColumnFamily[] families = others is null ? first!.AsArray : [first!, .. others];
         Writer writer = new(batch, (options ?? WriteOptions.Default).Sync, record, recordLength, families);
+        Commit(writer);
+        writer.ThrowIfFailed();
+
+        // The group was appended and its leader completed the writer, so nothing reads the record any
+        // more. Only here: after a failure or an interrupted wait, a leader or the system may still
+        // read it, so the buffer is left to the garbage collector.
+        if (recordLength > MaxKeptRecord)
+            _recordBuffers.Return(record);
+
+        batch.Sequence = writer.FirstSequence;
+        batch.GroupLastSequence = writer.GroupLastSequence;
+    }
+
+    // Take the writer through the write queue, as a member or the leader of a group, until its group
+    // is done: published, or failed with the failure in the writer. Throws when the database accepts
+    // no writes.
+    private void Commit(Writer writer)
+    {
         List<Writer>? group = null;
         long spinTicks = 0;
         bool probe = false;
@@ -1029,12 +1052,7 @@ public sealed class SolariumDb : IDisposable
         {
             group = WaitForGroup(writer, spinTicks, probe);
             if (group is null)
-            {
-                writer.ThrowIfFailed();
-                batch.Sequence = writer.FirstSequence;
-                batch.GroupLastSequence = writer.GroupLastSequence;
                 return;
-            }
         }
 
         Exception? failure = null;
@@ -1089,18 +1107,11 @@ public sealed class SolariumDb : IDisposable
         if (_pipelined && failure is null)
         {
             CommitInMemTableStage(group, writer, range, leadsMemTableStage);
-            writer.ThrowIfFailed();
-            batch.Sequence = writer.FirstSequence;
-            batch.GroupLastSequence = writer.GroupLastSequence;
             return;
         }
 
         foreach (Writer member in group)
             member.Complete(failure);
-
-        writer.ThrowIfFailed();
-        batch.Sequence = writer.FirstSequence;
-        batch.GroupLastSequence = writer.GroupLastSequence;
     }
 
     /// <summary>
@@ -1685,9 +1696,9 @@ public sealed class SolariumDb : IDisposable
         ReadOnlySpan<byte> records;
         if (group.Count == 1 && group[0].OwnedRecord is { } owned)
         {
-            // A large batch is alone in its group, and its record is its writer's own array, which
-            // waits in Write until the group completes: completed in place and appended from there,
-            // it is not copied into _records, which would grow to its size, by doubling.
+            // A large batch is alone in its group, and its record is in a buffer that is its writer's
+            // until the group completes: completed in place and appended from there, it is not copied
+            // into _records, which would grow to its size, by doubling.
             Writer writer = group[0];
             writer.FirstSequence = first;
             records = owned.AsSpan(0, writer.RecordLength);
@@ -1959,14 +1970,15 @@ public sealed class SolariumDb : IDisposable
         return now;
     }
 
-    // A buffer of at least `length` bytes for the record of this thread's batch.
-    private static byte[] RecordBuffer(int length)
+    // A buffer of at least `length` bytes for the record of this thread's batch: the thread's own, or
+    // for a record above MaxKeptRecord one of _recordBuffers, which Write returns.
+    private byte[] RecordBuffer(int length)
     {
         if (t_record is { } kept && kept.Length >= length)
             return kept;
 
         if (length > MaxKeptRecord)
-            return GC.AllocateUninitializedArray<byte>(length);
+            return _recordBuffers.Rent(length);
 
         byte[] record = GC.AllocateUninitializedArray<byte>(Math.Max(256, (int)BitOperations.RoundUpToPowerOf2((uint)length)));
         t_record = record;
@@ -1975,6 +1987,9 @@ public sealed class SolariumDb : IDisposable
 
     /// <summary>The length of this thread's kept record buffer, 0 when it has none.</summary>
     internal static int KeptRecordBufferLength => t_record?.Length ?? 0;
+
+    /// <summary>The buffers of the records above <see cref="MaxKeptRecord"/> bytes.</summary>
+    internal RecordBufferPool RecordBuffers => _recordBuffers;
 
     /// <summary>
     /// The capacity of the buffer that the leader copies a group's records into. A batch above
@@ -3583,9 +3598,10 @@ public sealed class SolariumDb : IDisposable
         public ReadOnlySpan<byte> Record => record.AsSpan(0, recordLength);
 
         /// <summary>
-        /// The array that holds <see cref="Record"/> when it is this writer's alone, a record above
-        /// <see cref="MaxKeptRecord"/> bytes, which no later write of the thread reuses: the leader
-        /// may complete it in place. Null for a record in the thread's kept buffer.
+        /// The buffer that holds <see cref="Record"/>, and can be longer, for a record above
+        /// <see cref="MaxKeptRecord"/> bytes. No other writer gets it from the pool until this writer's
+        /// group is done, so the leader may complete the record in place. Null for a record in the
+        /// thread's kept buffer.
         /// </summary>
         public byte[]? OwnedRecord => recordLength > MaxKeptRecord ? record : null;
 

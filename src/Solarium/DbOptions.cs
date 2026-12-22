@@ -42,7 +42,8 @@ public sealed record DbOptions
     /// The most bytes of WAL records that one write group takes, as RocksDB's
     /// <c>max_write_batch_group_size_bytes</c>: when the leader's batch is at most an eighth of it,
     /// the group takes up to the leader's size plus an eighth. A batch larger than this is a group
-    /// of its own. Default: 1 MiB, as in RocksDB. Must be positive.
+    /// of its own. The database keeps the buffers of large records for later writes: at most 8, of at
+    /// most twice this size each. Default: 1 MiB, as in RocksDB. Must be positive.
     /// </summary>
     public long MaxWriteBatchGroupSizeBytes { get; init; } = 1L << 20;
 

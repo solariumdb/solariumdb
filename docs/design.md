@@ -25,7 +25,9 @@ Each family has a **version**, like RocksDB's `SuperVersion`. It lists the activ
 
 The tests can turn pipelining off with an internal option. The leader then publishes its group before it offers leadership.
 
-A record above 64 KiB is in an array of its writer. If it is alone in its group, the leader appends that array directly, and the batch is not in memory twice. After a group larger than twice the cap, the leader's buffer is replaced to release its memory.
+A record of up to 64 KiB is in a buffer that its thread keeps. A larger record is in a buffer that its writer rents from the database's `RecordBufferPool`. If the record is alone in its group, the leader appends that buffer directly, and the batch is not in memory twice. After a group larger than twice the cap, the leader's buffer is replaced to release its memory.
+
+The pool keeps at most 8 buffers, each of at most twice the cap (2 MiB by default), and no more buffers than the writers that had a large record at once. Without it, a workload that writes large batches all the time allocates each record on the large object heap, and a process near its heap limit then runs frequent compacting collections. A record above twice the cap gets an array that is not kept. A writer returns its buffer only after its group succeeded. After a failure or an interrupted wait, a leader or the system may still read the buffer, so the pool does not get it back.
 
 ### Invariants
 
