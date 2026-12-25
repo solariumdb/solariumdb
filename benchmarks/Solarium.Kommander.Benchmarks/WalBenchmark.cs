@@ -33,6 +33,10 @@ internal static class WalBenchmark
 
     private static readonly string[] AllEngines = ["rocksdb", "solarium", "solarium-io_uring"];
 
+    // An engine with this at its end is the Solarium one before it, without the zeros that the default tuning writes
+    // ahead of the records of a WAL file. Not in AllEngines: it differs in the synced cases only.
+    private const string UnfilledSuffix = "-unfilled";
+
     /// <summary>Runs the cases that <paramref name="args"/> select and prints each run, a summary, and optionally a CSV.</summary>
     public static void Run(string[] args)
     {
@@ -121,7 +125,7 @@ internal static class WalBenchmark
     private static WalRun RunOne(WalCase walCase, string engine, int repeat, string root, TimeSpan warmup, TimeSpan measured, int? readers, int checkpointEvery, double rate)
     {
         string path = Path.Combine(root, $"solarium-wal-bench-{Guid.NewGuid():N}");
-        IStorageEnvironment? environment = engine == "solarium-io_uring" ? new IoUringStorageEnvironment() : null;
+        IStorageEnvironment? environment = engine is "solarium-io_uring" or "solarium-io_uring" + UnfilledSuffix ? new IoUringStorageEnvironment() : null;
         try
         {
             using IWAL wal = Open(engine, path, walCase.Sync, environment);
@@ -152,9 +156,15 @@ internal static class WalBenchmark
     private static IWAL Open(string engine, string path, bool sync, IStorageEnvironment? environment) => engine switch
     {
         "rocksdb" => new RocksDbWAL(path, "wal", NullLogger<IRaft>.Instance, syncWrites: sync),
-        "solarium" or "solarium-io_uring" => new SolariumWAL(path, "wal", NullLogger<IRaft>.Instance, syncWrites: sync,
-            new SolariumWalOptions { Environment = environment ?? DefaultStorageEnvironment.Instance }),
-        _ => throw new ArgumentException($"Unknown engine '{engine}'; the engines are {string.Join(", ", AllEngines)}."),
+        "solarium" or "solarium-io_uring" =>
+            new SolariumWAL(path, "wal", NullLogger<IRaft>.Instance, syncWrites: sync, new SolariumWalOptions { Environment = environment ?? DefaultStorageEnvironment.Instance }),
+        "solarium" + UnfilledSuffix or "solarium-io_uring" + UnfilledSuffix =>
+            new SolariumWAL(path, "wal", NullLogger<IRaft>.Instance, syncWrites: sync, new SolariumWalOptions
+            {
+                Environment = environment ?? DefaultStorageEnvironment.Instance,
+                WalFillAheadBytes = 0,
+            }),
+        _ => throw new ArgumentException($"Unknown engine '{engine}'; the engines are {string.Join(", ", AllEngines)}, and a Solarium one with '{UnfilledSuffix}' after it."),
     };
 
     private static WalRun Measure(IWAL wal, WalCase walCase, string engine, int repeat, TimeSpan warmup, TimeSpan measured, int? readerCount, int checkpointEvery, double rate)

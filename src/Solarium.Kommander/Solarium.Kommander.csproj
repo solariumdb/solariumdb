@@ -9,7 +9,7 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="Kommander" Version="1.16.14" />
+    <PackageReference Include="Kommander" Version="1.17.2" />
   </ItemGroup>
 
   <ItemGroup>

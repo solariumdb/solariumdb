@@ -145,7 +145,8 @@ public sealed class CrashTests(ITestOutputHelper output) : IDisposable
     // eight run four compaction threads; seeds 8 to 15 of each sixteen pace their tables and start their
     // writeback every 16 KB; seeds 16 to 31 of each thirty-two cap their memtables across families at 24 KB;
     // seeds 32 to 63 of each sixty-four keep index and filter blocks in a 4 KB cache, which rereads them on
-    // most lookups, and pin level 0's when the seed is odd.
+    // most lookups, and pin level 0's when the seed is odd. Every third seed fills its WAL files with zeros
+    // ahead of the records, so a crash leaves zeros after them or cuts a rotation that removes them.
     private static DbOptions Options(PowerLossEnvironment environment, int seed)
     {
         Cache? cache = seed % 64 >= 32 ? new Cache(4 * 1024) : null;
@@ -171,6 +172,7 @@ public sealed class CrashTests(ITestOutputHelper output) : IDisposable
             RateLimiter = seed % 16 >= 8 ? new RateLimiter(256L * 1024 * 1024) : null,
             BytesPerSync = seed % 16 >= 8 ? 16 * 1024 : 0,
             DbWriteBufferSize = seed % 32 >= 16 ? 24 * 1024 : 0,
+            WalFillAheadBytes = seed % 3 == 0 ? 8 * 1024 : 0,
         };
     }
 

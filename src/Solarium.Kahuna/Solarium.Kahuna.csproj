@@ -15,7 +15,7 @@
   </ItemGroup>
 
   <ItemGroup>
-    <PackageReference Include="Kahuna.Core" Version="1.21.4" />
+    <PackageReference Include="Kahuna.Core" Version="1.22.1" />
   </ItemGroup>
 
   <!-- The Kahuna server that loads this extension has Kahuna.Core, Kommander and every package they use,

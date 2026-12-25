@@ -12,7 +12,7 @@ namespace Solarium.Engine;
 /// <remarks>
 /// File and record layout, little-endian:
 /// <code>
-///   file      = [u32 magic "SWAL"][u32 version = 2][record]...
+///   file      = [u32 magic "SWAL"][u32 version = 2][record]...[zeros]
 ///   record    = [u32 payload length][u32 CRC-32 of payload][payload]
 ///   payload   = [u64 first sequence number][u64 durable offset][u32 operation count][operation]...
 ///   operation = [u8 kind][u32 column family id][u32 key length][key]                       delete
@@ -22,6 +22,11 @@ namespace Solarium.Engine;
 /// the file that a completed flush had made durable when the record was appended, so a record after
 /// damage tells whether the damaged bytes had been flushed. A file of version 1, written before the
 /// header existed, starts with its first record, and its payload has no durable offset.
+/// <para>
+/// Zeros after the last record are not part of the log. A log that is filled ahead (<see cref="Fill"/>)
+/// has them while it is the current one, and after a crash; <see cref="Finish"/> cuts them. The length of
+/// a record is never 0, so replay ends at them as at any torn tail.
+/// </para>
 /// </remarks>
 internal sealed class WriteAheadLog : IDisposable
 {
@@ -37,15 +42,34 @@ internal sealed class WriteAheadLog : IDisposable
     private long _end;       // written by the appending thread only
     private long _durable;   // raised by any thread that flushed the file
 
-    private WriteAheadLog(IStorageFile file, int version, long end, long durable)
+    // The zeros after the last record; see Fill. The filling thread writes them through a handle of its
+    // own. Linux reports a failed writeback once to each open handle, at its next flush: with one handle
+    // for both threads, a flush of the filling thread could take the report of a record that was lost, and
+    // the flush of the write that waits for that record would succeed.
+    private readonly IStorageFile? _fillFile;   // null: the log is never filled
+    private readonly object _fillLock = new();
+    private long _reserved;                     // under _fillLock: the end of the newest append, begun or done; zeros go only after it
+    private long _filled;                       // written under _fillLock: the end of the zeros written
+    private long _zeroWrite = long.MaxValue;    // under _fillLock: the offset of the zero write in flight; MaxValue: none
+    private bool _filling;                      // under _fillLock: the filling thread is in Fill
+    private bool _fillEnded;                    // written under _fillLock: Fill writes nothing more
+    private Exception? _fillFlushFailure;       // written under _fillLock, read once the filling ended
+
+    private WriteAheadLog(IStorageFile file, int version, long end, long durable, IStorageFile? fillFile = null)
     {
         _file = file;
         _version = version;
         _end = end;
         _durable = durable;
+        _fillFile = fillFile;
+        _reserved = end;
+        _filled = end;
     }
 
-    /// <summary>Bytes of the file up to the end of its last intact record.</summary>
+    /// <summary>
+    /// Bytes of the file up to the end of its last intact record: the amount of log in it. The file itself
+    /// is longer while zeros follow the records.
+    /// </summary>
     public long Length => Volatile.Read(ref _end);
 
     /// <summary>The length of the file that a completed flush made durable, for <see cref="CopyRecord"/>.</summary>
@@ -55,14 +79,19 @@ internal sealed class WriteAheadLog : IDisposable
     /// Start a log in <paramref name="file"/>, which must be empty: its header is written and flushed
     /// before any record, so a crash never leaves a record without it.
     /// </summary>
-    public static WriteAheadLog Create(IStorageFile file)
+    /// <param name="file">The file, which the log owns from here on.</param>
+    /// <param name="fillFile">
+    /// A second handle of the same file, which the log owns too, for <see cref="Fill"/>. Null: the log is
+    /// never filled, and the file grows with each append.
+    /// </param>
+    public static WriteAheadLog Create(IStorageFile file, IStorageFile? fillFile = null)
     {
         Span<byte> header = stackalloc byte[FileHeaderSize];
         WriteUInt32LittleEndian(header, Magic);
         WriteInt32LittleEndian(header[4..], Version);
         file.Write(header, 0);
         file.Flush();
-        return new WriteAheadLog(file, Version, FileHeaderSize, FileHeaderSize);
+        return new WriteAheadLog(file, Version, FileHeaderSize, FileHeaderSize, fillFile);
     }
 
     /// <summary>
@@ -82,7 +111,11 @@ internal sealed class WriteAheadLog : IDisposable
     /// False for a WAL file that is not the newest: it was flushed before the next file started, so
     /// a crash cannot damage it, and any damage fails the open.
     /// </param>
-    public static WriteAheadLog Open(IStorageFile file, Action<long, List<WalOperation>> replay, bool tolerateTornTail = true)
+    /// <param name="replayed">
+    /// Called after the last intact batch and before anything is cut off, so that the caller can throw
+    /// when the log ends too early and leave the file as it is. Null: no check.
+    /// </param>
+    public static WriteAheadLog Open(IStorageFile file, Action<long, List<WalOperation>> replay, bool tolerateTornTail = true, Action? replayed = null)
     {
         long fileLength = file.GetLength();
         int version = ReadVersion(file, fileLength);
@@ -156,6 +189,7 @@ internal sealed class WriteAheadLog : IDisposable
                         "but so can damage to flushed data.");
             }
 
+            replayed?.Invoke();
             if (fileLength > recordOffset)
             {
                 file.SetLength(recordOffset);
@@ -287,7 +321,8 @@ internal sealed class WriteAheadLog : IDisposable
 
     /// <summary>
     /// Write <paramref name="records"/> after the last record; flush them when <paramref name="sync"/>
-    /// is set. One thread at a time, on a log from <see cref="Create"/>.
+    /// is set. One thread at a time, on a log from <see cref="Create"/>. Waits for a zero write of
+    /// <see cref="Fill"/> only when it is in flight where the records go.
     /// </summary>
     public void Append(ReadOnlySpan<byte> records, bool sync)
     {
@@ -295,6 +330,9 @@ internal sealed class WriteAheadLog : IDisposable
             throw new InvalidOperationException("A WAL file of an older version is only replayed, never appended to.");
 
         long end = _end + records.Length;
+        if (_fillFile is not null)
+            ReserveForAppend(end);
+
         _file.Write(records, _end);
         if (sync)
         {
@@ -305,8 +343,201 @@ internal sealed class WriteAheadLog : IDisposable
         Volatile.Write(ref _end, end);
     }
 
-    /// <summary>Closes the log file.</summary>
-    public void Dispose() => _file.Dispose();
+    /// <summary>
+    /// End the log: cut the zeros after the last record, and make the records and the cut durable. The file
+    /// then holds its records alone, as a file that a newer one follows must. The log takes no append and no
+    /// fill after it. The caller is the appending thread, or has stopped it.
+    /// </summary>
+    /// <exception cref="IOException">The cut or the flush failed, or a flush of <see cref="Fill"/> had failed.</exception>
+    public void Finish()
+    {
+        EndFill();
+        if (_fillFile is not null)
+        {
+            // Not every system reports a failed writeback to each handle, so a flush here could succeed over it.
+            if (_fillFlushFailure is not null)
+                throw new IOException("A flush of the WAL file had failed while zeros were written after its records.", _fillFlushFailure);
+
+            // The file's own length: a zero write that failed can have left some of its zeros.
+            if (_file.GetLength() > Length)
+                _file.SetLength(Length);
+        }
+
+        Flush();
+    }
+
+    /// <summary>Closes the log file, once the filling thread is out of it.</summary>
+    public void Dispose()
+    {
+        EndFill();
+        _fillFile?.Dispose();
+        _file.Dispose();
+    }
+
+    // ── Zeros ahead of the records ───────────────────────────────────────────────────────────────
+
+    /// <summary>
+    /// Whether less than half of <paramref name="ahead"/> bytes of zeros are left after the last record, so
+    /// that a <see cref="Fill"/> writes a large part at once. False on a log that is not filled, or no more.
+    /// Any thread.
+    /// </summary>
+    public bool WantsFill(long ahead)
+    {
+        return _fillFile is not null && !Volatile.Read(ref _fillEnded) && Volatile.Read(ref _filled) - Length < ahead / 2;
+    }
+
+    /// <summary>
+    /// Write zeros after the last record, until <paramref name="ahead"/> bytes of them follow it, and flush
+    /// them. A record that then goes over them changes neither the file's length nor its blocks, so its flush
+    /// is a write of the data alone, with no commit of the file system's journal. They are written, and not
+    /// only allocated: a file system marks an allocated block as unwritten, and the first write to it changes
+    /// that mark, which is metadata again.
+    /// </summary>
+    /// <remarks>
+    /// One thread at a time, any thread, while another one appends. The zeros never touch a record: each
+    /// write starts after the newest append, and an append that reaches a zero write in flight waits for it
+    /// (<see cref="Append"/>). A failed write of zeros, such as on a full disk, ends the filling of this log
+    /// and nothing else: the file grows with its appends again, and an append that finds no space fails on
+    /// its own.
+    /// </remarks>
+    /// <param name="ahead">The bytes of zeros to have after the last record.</param>
+    /// <param name="zeros">The bytes of one write, all zeros. An append may wait for one such write.</param>
+    /// <returns>The bytes of zeros written, and whether a write of them failed.</returns>
+    /// <exception cref="IOException">
+    /// The flush failed. It covers records too, so the state of the file is unknown, as after a failed
+    /// <see cref="Flush"/>.
+    /// </exception>
+    public (long Written, bool Failed) Fill(long ahead, byte[] zeros)
+    {
+        lock (_fillLock)
+        {
+            if (_fillFile is null || _fillEnded)
+                return (0, false);
+
+            _filling = true;
+        }
+
+        try
+        {
+            long target = Length + ahead;
+            long written = 0;
+            while (NextZeros(target, zeros.Length, out long from, out int count))
+            {
+                if (!WriteZeros(zeros.AsSpan(0, count), from))
+                    return (written, true);
+
+                written += count;
+            }
+
+            // A log that ended meanwhile is flushed by what ended it, or is closing after a failure.
+            if (written > 0 && !Volatile.Read(ref _fillEnded))
+                FlushZeros();
+
+            return (written, false);
+        }
+        finally
+        {
+            lock (_fillLock)
+            {
+                _filling = false;
+                Monitor.PulseAll(_fillLock);
+            }
+        }
+    }
+
+    // The next write of zeros up to target, now in flight: after the zeros written and after the newest
+    // append, which can have gone past them. It ends at a multiple of size, so the ones after it cover whole
+    // pages. False when the zeros reach the target or the filling ended.
+    private bool NextZeros(long target, int size, out long from, out int count)
+    {
+        lock (_fillLock)
+        {
+            from = Math.Max(_filled, _reserved);
+            count = (int)Math.Clamp(target - from, 0, size - (from % size));
+            if (_fillEnded || count == 0)
+                return false;
+
+            _zeroWrite = from;
+            return true;
+        }
+    }
+
+    // The write that NextZeros put in flight. False when it failed: some of its zeros can be in the file,
+    // where a record overwrites them or Finish cuts them, and the log is filled no more.
+    private bool WriteZeros(ReadOnlySpan<byte> zeros, long from)
+    {
+        bool done = false;
+        try
+        {
+            _fillFile!.Write(zeros, from);
+            done = true;
+        }
+        catch (Exception)
+        {
+            // No record is lost with it: the caller counts it, and an append reports a disk that is full.
+        }
+
+        lock (_fillLock)
+        {
+            if (done)
+                Volatile.Write(ref _filled, from + zeros.Length);
+            else
+                Volatile.Write(ref _fillEnded, true);
+
+            _zeroWrite = long.MaxValue;
+            Monitor.PulseAll(_fillLock);
+        }
+
+        return done;
+    }
+
+    // Make the zeros durable, and with them every record appended before.
+    private void FlushZeros()
+    {
+        long end = Length;
+        try
+        {
+            _fillFile!.Flush();
+        }
+        catch (Exception e)
+        {
+            lock (_fillLock)
+            {
+                _fillFlushFailure = e;
+                Volatile.Write(ref _fillEnded, true);
+            }
+
+            throw;
+        }
+
+        NoteDurable(end);
+    }
+
+    // Before an append writes up to end: no zero write starts before end any more, and the one in flight
+    // there, if any, is done. So the zeros come before the records in the file, never over them.
+    private void ReserveForAppend(long end)
+    {
+        lock (_fillLock)
+        {
+            _reserved = end;
+            while (_zeroWrite < end)
+                Monitor.Wait(_fillLock);
+        }
+    }
+
+    // Returns once the filling thread is out of Fill, and it writes no zeros after that.
+    private void EndFill()
+    {
+        if (_fillFile is null)
+            return;
+
+        lock (_fillLock)
+        {
+            Volatile.Write(ref _fillEnded, true);
+            while (_filling)
+                Monitor.Wait(_fillLock);
+        }
+    }
 
     // The fields before the first operation: the first sequence number, the durable offset (version
     // 2), and the operation count.

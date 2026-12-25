@@ -1,11 +1,13 @@
 // Ported from Kommander's RocksDbWAL (https://github.com/kahunakv/kommander, Kommander/WAL/RocksDbWAL.cs at
 // commit 1bee500, its storage-damage contract at commit e2763bc, SerializesSyncedWrites at commit 884f39c, which
 // set 1.15.6, GetTermAndTimeAt at commit 4c91c71, the checkpoint rule over unresolved rows with
-// CertifyResolvedThrough and RepairLastCheckpoint at commit 1ebe7d0, and the HLC floor removal of
-// DeletePartitionWAL at commit d6295b2; the file is the same at 9fb2d7c, which set 1.16.14), MIT License,
-// Copyright (c) 2025 Andres Gutierrez. The key layout, the row encoding, the metadata keys, the commit frontier,
-// the compaction floor, the acknowledged-presence watermark, the fail-stop on corruption and the two ledgers are
-// the same; each RocksDB call is replaced by its Solarium equivalent.
+// CertifyResolvedThrough and RepairLastCheckpoint at commit 1ebe7d0, the HLC floor removal of
+// DeletePartitionWAL at commit d6295b2, and the rows that the commit frontier proves at commit b67099b; compared
+// with the file at commit e4ab75b, which set 1.17.2), MIT License, Copyright (c) 2025 Andres Gutierrez. The key
+// layout, the row encoding, the metadata keys, the commit frontier, the compaction floor, the acknowledged-presence
+// watermark, the fail-stop on corruption and the two ledgers are the same; each RocksDB call is replaced by its
+// Solarium equivalent. RocksDbWAL's reuse of log files and its replay witness (commit 3838ac4) are left out: they
+// are about RocksDB's log format.
 
 using System.Buffers;
 using System.Collections.Concurrent;
@@ -206,6 +208,9 @@ public sealed class SolariumWAL : IWAL
         if (options.MaxTotalWalSizeFlushUnits < 0)
             throw new ArgumentOutOfRangeException(nameof(options), $"MaxTotalWalSizeFlushUnits ({options.MaxTotalWalSizeFlushUnits}) must be 0 or positive.");
 
+        if (options.WalFillAheadBytes < 0)
+            throw new ArgumentOutOfRangeException(nameof(options), $"WalFillAheadBytes ({options.WalFillAheadBytes}) must be 0 or positive.");
+
         _logger = logger;
         _tickSource = options.TickSource;
         _writeOptions = syncWrites ? WriteOptions.Synced : WriteOptions.Default;
@@ -240,6 +245,10 @@ public sealed class SolariumWAL : IWAL
             MaxTotalWalSize = options.MaxTotalWalSizeFlushUnits > 0 ? checked(options.ShardWriteBufferSizeBytes * options.MaxTotalWalSizeFlushUnits) : 0,
             MaxBackgroundCompactions = options.MaxBackgroundCompactions,
             WriteBufferManager = options.WriteBufferManager,
+
+            // Without syncWrites, the open still syncs a write for the ledger, which would ask for zeros that no
+            // later write uses.
+            WalFillAheadBytes = syncWrites ? options.WalFillAheadBytes : 0,
         };
 
         _enginePath = Path.Combine(path, revision);
@@ -869,6 +878,17 @@ public sealed class SolariumWAL : IWAL
                     ? WriteOne(logs[0].Item1, logs[0].Item2[0], options)
                     : WriteMany(logs, exclusive, options, acknowledgedPresence);
             }
+            catch
+            {
+                // The batch can have landed although the write failed (the sync ledger), and then the rows it put
+                // at or below a frontier went unrecorded. The proof goes while the write guard is held, so no
+                // checkpoint reads it in between.
+                foreach ((int partitionId, List<RaftLog> _) in logs)
+                    lock (FrontierLock(partitionId))
+                        _frontierProvenRows.TryRemove(partitionId, out _);
+
+                throw;
+            }
             finally
             {
                 if (exclusive)
@@ -881,12 +901,6 @@ public sealed class SolariumWAL : IWAL
         // instead of probing the volume of a closed WAL. The other write paths filter it the same way.
         catch (Exception e) when (e is not ObjectDisposedException)
         {
-            // The batch can have landed although the write failed (the sync ledger), and then the rows it put at
-            // or below a frontier went unrecorded.
-            foreach ((int partitionId, List<RaftLog> _) in logs)
-                lock (FrontierLock(partitionId))
-                    _frontierProvenRows.TryRemove(partitionId, out _);
-
             _logger.LogError("Error during write: {Message}\n{StackTrace}", e.Message, e.StackTrace);
             NoteStorageFailure(e);
             return RaftOperationStatus.Errored;
@@ -975,7 +989,10 @@ public sealed class SolariumWAL : IWAL
         return RaftOperationStatus.Success;
     }
 
-    // The frontier locks of the partitions with commit markers, in ascending order, held through the write.
+    // The frontier locks of the partitions with commit markers, in ascending order, held through the write. The rows
+    // that landed are noted after it, under one frontier lock at a time: a partition without a marker can sort below
+    // one that is still locked, and a second batch that holds its lock and waits for the other one would never get
+    // it. The write guard stays held, so no checkpoint reads the proof in between.
     private RaftOperationStatus WriteMany(List<(int, List<RaftLog>)> logs, bool exclusive, WriteOptions options, IReadOnlyDictionary<int, long>? acknowledgedPresence)
     {
         List<int>? advancing = null;
@@ -989,26 +1006,33 @@ public sealed class SolariumWAL : IWAL
                     break;
                 }
 
-        if (advancing is null)
-            return WriteManyLocked(logs, exclusive, options, acknowledgedPresence);
-
-        advancing.Sort();
+        List<LandedRows>? landed;
+        advancing?.Sort();
         int held = 0;
         try
         {
-            for (; held < advancing.Count; held++)
-                Monitor.Enter(FrontierLock(advancing[held]));
+            for (; held < (advancing?.Count ?? 0); held++)
+                Monitor.Enter(FrontierLock(advancing![held]));
 
-            return WriteManyLocked(logs, exclusive, options, acknowledgedPresence);
+            landed = WriteManyLocked(logs, exclusive, options, acknowledgedPresence);
         }
         finally
         {
             for (int i = held - 1; i >= 0; i--)
-                Monitor.Exit(FrontierLock(advancing[i]));
+                Monitor.Exit(FrontierLock(advancing![i]));
         }
+
+        if (landed is not null)
+            foreach (LandedRows rows in landed)
+                if (rows.Rows is not null)
+                    NoteRowsLanded(rows.PartitionId, rows.Rows);
+
+        return RaftOperationStatus.Success;
     }
 
-    private RaftOperationStatus WriteManyLocked(List<(int, List<RaftLog>)> logs, bool exclusive, WriteOptions options, IReadOnlyDictionary<int, long>? acknowledgedPresence)
+    // Under the frontier locks of the partitions with commit markers. Returns what the batch changed at or below a
+    // frontier, null for nothing, with the frontier advances already noted; the caller notes the rows.
+    private List<LandedRows>? WriteManyLocked(List<(int, List<RaftLog>)> logs, bool exclusive, WriteOptions options, IReadOnlyDictionary<int, long>? acknowledgedPresence)
     {
         // The entries of each partition, grouped by shard. A partition that appears once keeps the
         // caller's list; a second appearance makes an owned merged copy.
@@ -1149,11 +1173,7 @@ public sealed class SolariumWAL : IWAL
 
         if (landed is not null)
             foreach (LandedRows rows in landed)
-            {
                 NoteFrontierAdvance(rows.PartitionId, rows.From, rows.To, rows.PassedCheckpoint);
-                if (rows.Rows is not null)
-                    NoteRowsLanded(rows.PartitionId, rows.Rows);
-            }
 
         if (acknowledgedPresence is not null)
             foreach ((int partitionId, long value) in acknowledgedPresence)
@@ -1166,7 +1186,7 @@ public sealed class SolariumWAL : IWAL
 
         Interlocked.Add(ref _commitMarkersAbsorbed, markersAbsorbed);
         NoteShardBytesWritten(shardBytes);
-        return RaftOperationStatus.Success;
+        return landed;
     }
 
     private static bool ContainsCommittedCheckpoint(List<(int, List<RaftLog>)> logs)
@@ -3470,9 +3490,18 @@ public sealed class SolariumWAL : IWAL
     /// <summary>1 while writes are stopped, else 0.</summary>
     internal long GetIsWriteStopped() => SumProperty("rocksdb.is-write-stopped", shardsOnly: true, first: true);
 
-    /// <summary>The bytes of the WAL files in the database directory, which a reopen replays. Never throws.</summary>
+    /// <summary>
+    /// The bytes of log in the WAL files of the database, which a reopen replays, without the zeros of
+    /// <see cref="SolariumWalOptions.WalFillAheadBytes"/> after them; while the database is closed, the bytes of
+    /// the files. Never throws.
+    /// </summary>
     internal long GetAliveWriteAheadLogBytes()
     {
+        // An open database has a current WAL file with a header at least, so 0 means that it is closed or failing.
+        long live = SumProperty("solarium.live-wal-files-size", shardsOnly: false, first: true);
+        if (live > 0)
+            return live;
+
         long total = 0;
         try
         {

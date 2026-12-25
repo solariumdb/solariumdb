@@ -25,7 +25,9 @@ public sealed class SyncLedgerAttestationTests : IDisposable
     {
         using EnvironmentScope scope = Environments.Create(environment);
         HookedEnvironment hooks = new(scope.Environment) { GatedPaths = path => path.EndsWith(".log", StringComparison.Ordinal) };
-        using SolariumWAL wal = Wals.Open(hooks, _directory.Path, syncWrites: true);
+
+        // Without zeros ahead of the records: their flush would pass for the leader's.
+        using SolariumWAL wal = Wals.Open(hooks, _directory.Path, syncWrites: true, new SolariumWalOptions { WalFillAheadBytes = 0 });
         using HookedEnvironment.GateRelease release = hooks.OpenGatesAtEnd();
         SolariumDb db = wal.DatabaseForTesting;
         const int followerCount = 16;

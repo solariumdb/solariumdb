@@ -55,6 +55,7 @@ The values that `ValueReader` and `IValueVisitor` receive belong to the engine a
 | --- | --- | --- |
 | `DefaultColumnFamilyOptions`, `ColumnFamilyOptions` | | The options of each column family descriptor |
 | `MaxTotalWalSize` | 0 (automatic) | `max_total_wal_size` |
+| `WalFillAheadBytes` | 0 (off) | None: RocksDB overwrites old log files instead (`recycle_log_file_num`). It is the size of the [zeros ahead of the WAL's records](durability.md#zeros-ahead-of-the-records). |
 | `DelayedWriteRate` | 16 MiB/s | `delayed_write_rate` |
 | `MaxWriteBatchGroupSizeBytes` | 1 MiB | `max_write_batch_group_size_bytes` |
 | `MaxBackgroundCompactions` | 1 | `max_background_compactions`. Flushes use a separate thread. |
@@ -79,7 +80,7 @@ The values that `ValueReader` and `IValueVisitor` receive belong to the engine a
 
 ## Properties
 
-`GetProperty` takes RocksDB's names and returns a decimal integer. It returns null for a name that is not supported. All names have the prefix `rocksdb.`.
+`GetProperty` takes RocksDB's names and returns a decimal integer. It returns null for a name that is not supported. All names in the table have the prefix `rocksdb.`.
 
 | Scope | Names |
 | --- | --- |
@@ -88,6 +89,8 @@ The values that `ValueReader` and `IValueVisitor` receive belong to the engine a
 | Database | `num-running-flushes`, `num-running-compactions`, `is-write-stopped`, `actual-delayed-write-rate` |
 
 The values match RocksDB's for the same writes, flushes and compactions. The [memory figures](rocksdb-differences.md#memory-figures) are an exception.
+
+`solarium.live-wal-files-size` is the number of bytes of log in the live WAL files, for the complete database. RocksDB has no such property. The files can be longer, because the zeros of `WalFillAheadBytes` do not count.
 
 ## Statistics
 

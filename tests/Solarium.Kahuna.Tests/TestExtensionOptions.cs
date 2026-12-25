@@ -8,6 +8,7 @@ using Kommander.Data;
 using Kommander.WAL;
 using Microsoft.Extensions.Logging.Abstractions;
 using Solarium.IoUring;
+using Solarium.Kommander;
 using Solarium.Storage;
 using Solarium.Tests;
 
@@ -16,8 +17,8 @@ namespace Solarium.Kahuna.Tests;
 /// <summary>
 /// The node's Solarium settings, from <c>--extension-option</c>: <c>solarium.environment</c> chooses the storage
 /// environment of the WAL and the store that the providers the extension loader creates open; io_uring is one
-/// environment for both; and an unknown Solarium setting or environment fails the open, naming it, while another
-/// extension's settings are left alone.
+/// environment for both; <c>solarium.wal-fill-ahead-mb</c> gives the WAL the zeros it keeps after its records; and
+/// an unknown Solarium setting or value fails the open, naming it, while another extension's settings are left alone.
 /// </summary>
 public sealed class TestExtensionOptions : IDisposable
 {
@@ -83,6 +84,46 @@ public sealed class TestExtensionOptions : IDisposable
         Assert.Contains(named, Assert.Throws<ArgumentException>(() => OpenWal(options)).Message, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public void The_wal_fills_its_files_ahead_by_the_mebibytes_of_the_setting_and_the_store_ignores_it()
+    {
+        Dictionary<string, string> options = new() { [SolariumExtensionOptions.WalFillAheadKey] = "2" };
+        using (SolariumPersistenceBackend store = OpenStore(options))
+            Assert.True(store.StoreKeyValues([Item("fill/1")]));
+
+        IWAL wal = OpenWal(options, syncWrites: true);
+        Assert.Equal(RaftOperationStatus.Success, wal.Write([(1, [new RaftLog { Id = 1, Term = 1, Type = RaftLogType.Committed, LogType = "op", LogData = [1, 2, 3] }])]));
+        Assert.True(SpinWait.SpinUntil(() => WalFileBytes() >= 2L << 20, TimeSpan.FromSeconds(30)), $"the WAL files have {WalFileBytes()} bytes");
+        ((IDisposable)wal).Dispose();
+        Assert.True(WalFileBytes() < 1L << 20);
+
+        IWAL reopened = OpenWal([], syncWrites: true);
+        Assert.Equal([1L], reopened.ReadLogsRange(1, 0).Select(log => log.Id));
+        ((IDisposable)reopened).Dispose();
+
+        long WalFileBytes() => new DirectoryInfo(Path.Combine(_directory.Path, "wal", "v1")).GetFiles("*.log").Sum(file => file.Length);
+    }
+
+    [Fact]
+    public void Without_the_setting_the_wal_keeps_its_own_default_and_0_turns_the_zeros_off()
+    {
+        SolariumWalProvider provider = new();
+        Assert.Equal(SolariumWalOptions.Default.WalFillAheadBytes, provider.WalOptions(Context([])).WalFillAheadBytes);
+        Assert.Equal(0, provider.WalOptions(Context(new() { [SolariumExtensionOptions.WalFillAheadKey] = "0" })).WalFillAheadBytes);
+        Assert.Equal(2L << 20, provider.WalOptions(Context(new() { [SolariumExtensionOptions.WalFillAheadKey] = "2" })).WalFillAheadBytes);
+    }
+
+    [Theory]
+    [InlineData("-1")]
+    [InlineData("8 MB")]
+    [InlineData("")]
+    public void A_fill_that_is_not_a_whole_number_of_mebibytes_fails_the_open_of_the_wal(string value)
+    {
+        Dictionary<string, string> options = new() { [SolariumExtensionOptions.WalFillAheadKey] = value };
+        ArgumentException e = Assert.Throws<ArgumentException>(() => OpenWal(options));
+        Assert.Contains($"{SolariumExtensionOptions.WalFillAheadKey}={value}", e.Message, StringComparison.Ordinal);
+    }
+
     public void Dispose() => _directory.Dispose();
 
     // The store and the WAL opened as the extension loader's providers open them, with the node's settings.
@@ -96,15 +137,17 @@ public sealed class TestExtensionOptions : IDisposable
             ExtensionOptions = options,
         });
 
-    private IWAL OpenWal(Dictionary<string, string> options) =>
-        new SolariumWalProvider().Open(new WalContext
-        {
-            Path = Path.Combine(_directory.Path, "wal"),
-            Revision = "v1",
-            SyncWrites = false,
-            Logger = NullLogger<IRaft>.Instance,
-            ExtensionOptions = options,
-        });
+    private IWAL OpenWal(Dictionary<string, string> options, bool syncWrites = false) =>
+        new SolariumWalProvider().Open(Context(options, syncWrites));
+
+    private WalContext Context(Dictionary<string, string> options, bool syncWrites = false) => new()
+    {
+        Path = Path.Combine(_directory.Path, "wal"),
+        Revision = "v1",
+        SyncWrites = syncWrites,
+        Logger = NullLogger<IRaft>.Instance,
+        ExtensionOptions = options,
+    };
 
     private static PersistenceRequestItem Item(string key) =>
         new(key,

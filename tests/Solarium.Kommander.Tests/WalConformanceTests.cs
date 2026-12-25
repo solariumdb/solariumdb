@@ -1,6 +1,6 @@
 // Copied without changes from Kommander (https://github.com/kahunakv/kommander), MIT License,
-// Copyright (c) 2025 Andres Gutierrez: Kommander.Tests/WAL/WalConformanceTests.cs at commit 9fb2d7c, the commit
-// that set version 1.16.14, the version Solarium.Kommander references. Only the abstract suite is copied; the
+// Copyright (c) 2025 Andres Gutierrez: Kommander.Tests/WAL/WalConformanceTests.cs at commit e4ab75b, the commit
+// that set version 1.17.2, the version Solarium.Kommander references. Only the abstract suite is copied; the
 // subclasses for Kommander's own backends are left out. It needs TestTempDirectories, copied beside it. Copy it
 // again, whole, when the package moves to a newer Kommander.
 

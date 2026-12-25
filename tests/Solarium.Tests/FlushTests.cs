@@ -518,6 +518,97 @@ public sealed class FlushTests : IDisposable
         Assert.Contains("is missing", e.Message);
     }
 
+    // The table of one family proves that the WAL was durable through its last write, so a WAL that ends before it
+    // lost flushed records of the other family. A cut between two records leaves no damage in the file itself, and a
+    // cut inside one looks like a torn tail.
+    [Theory]
+    [MemberData(nameof(Environments.Available), MemberType = typeof(Environments))]
+    public void A_wal_that_ends_before_a_flushed_table_refuses_to_open_and_keeps_its_file(string environment)
+    {
+        using EnvironmentScope scope = Environments.Create(environment);
+        DbOptions options = scope.Options() with { CreateMissingColumnFamilies = true };
+        long afterTheFirst;
+        string wal;
+        using (SolariumDb db = SolariumDb.Open(DbPath, options, ["quiet"]))
+        {
+            wal = Assert.Single(Directory.GetFiles(DbPath, "*.log"));
+            db.Put(B("kept"), B("1"), db.GetColumnFamily("quiet"), WriteOptions.Synced);
+            afterTheFirst = new FileInfo(wal).Length;
+            db.Put(B("lost"), B("1"), db.GetColumnFamily("quiet"), WriteOptions.Synced);
+            db.Put(B("k"), B("1"), options: WriteOptions.Synced);
+            db.Flush();
+        }
+
+        byte[] whole = File.ReadAllBytes(wal);
+        foreach (long cut in (long[])[afterTheFirst, afterTheFirst + 5, whole.Length - 1])
+        {
+            File.WriteAllBytes(wal, whole[..(int)cut]);
+            SolariumException e = Assert.Throws<SolariumException>(() => SolariumDb.Open(DbPath, options));
+            Assert.True(e.IsCorruption);
+            Assert.Contains("but an SSTable holds sequence number 3", e.Message);
+            Assert.Equal(whole[..(int)cut], File.ReadAllBytes(wal));
+        }
+
+        File.WriteAllBytes(wal, whole);
+        using SolariumDb repaired = SolariumDb.Open(DbPath, options);
+        Assert.Equal("1", S(repaired.Get(B("lost"), repaired.GetColumnFamily("quiet"))));
+    }
+
+    // The file that lost its end is not the newest one: each open starts a new WAL file, and the older one stays for
+    // the family that never flushed.
+    [Theory]
+    [MemberData(nameof(Environments.Available), MemberType = typeof(Environments))]
+    public void An_older_wal_file_that_ends_before_a_flushed_table_refuses_to_open(string environment)
+    {
+        using EnvironmentScope scope = Environments.Create(environment);
+        DbOptions options = scope.Options() with { CreateMissingColumnFamilies = true };
+        long afterTheFirst;
+        string oldest;
+        using (SolariumDb db = SolariumDb.Open(DbPath, options, ["quiet"]))
+        {
+            oldest = Assert.Single(Directory.GetFiles(DbPath, "*.log"));
+            db.Put(B("kept"), B("1"), db.GetColumnFamily("quiet"), WriteOptions.Synced);
+            afterTheFirst = new FileInfo(oldest).Length;
+            db.Put(B("lost"), B("1"), db.GetColumnFamily("quiet"), WriteOptions.Synced);
+            db.Put(B("k"), B("1"), options: WriteOptions.Synced);
+            db.Flush();
+        }
+
+        using (SolariumDb db = SolariumDb.Open(DbPath, options))
+            Assert.Equal(2, db.WalFileNumbers.Length);
+
+        File.WriteAllBytes(oldest, File.ReadAllBytes(oldest)[..(int)afterTheFirst]);
+        SolariumException e = Assert.Throws<SolariumException>(() => SolariumDb.Open(DbPath, options));
+        Assert.True(e.IsCorruption);
+        Assert.Contains("but an SSTable holds sequence number 3", e.Message);
+    }
+
+    // The counterpart: tables hold everything, and the WAL file in use has no record yet or an unsynced one that a
+    // power loss tore. Neither ends before the tables by any fault.
+    [Theory]
+    [MemberData(nameof(Environments.Available), MemberType = typeof(Environments))]
+    public void A_torn_first_record_after_a_flush_of_everything_opens(string environment)
+    {
+        using EnvironmentScope scope = Environments.Create(environment);
+        using (SolariumDb db = SolariumDb.Open(DbPath, scope.Options()))
+        {
+            db.Put(B("a"), B("1"));
+            db.Put(B("b"), B("1"));
+            db.Flush();
+            db.Put(B("torn"), B("1"));
+        }
+
+        string wal = Assert.Single(Directory.GetFiles(DbPath, "*.log"));
+        using (FileStream file = File.Open(wal, FileMode.Open))
+            file.SetLength(file.Length - 1);
+
+        for (int open = 0; open < 2; open++)
+        {
+            using SolariumDb db = SolariumDb.Open(DbPath, scope.Options());
+            Assert.Equal(["1", "1", null], db.MultiGet([B("a"), B("b"), B("torn")]).Select(value => value is null ? null : S(value)));
+        }
+    }
+
     [Fact]
     public void Damage_to_a_wal_file_that_a_newer_one_follows_refuses_to_open()
     {

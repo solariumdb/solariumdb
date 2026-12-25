@@ -29,6 +29,8 @@ A record of up to 64 KiB is in a buffer that its thread keeps. A larger record i
 
 The pool keeps at most 8 buffers, each of at most twice the cap (2 MiB by default), and no more buffers than the writers that had a large record at once. Without it, a workload that writes large batches all the time allocates each record on the large object heap, and a process near its heap limit then runs frequent compacting collections. A record above twice the cap gets an array that is not kept. A writer returns its buffer only after its group succeeded. After a failure or an interrupted wait, a leader or the system may still read the buffer, so the pool does not get it back.
 
+With `WalFillAheadBytes`, a thread keeps zeros after the last record of the current WAL file, so that the flush of a synced group does not commit file system metadata (see [durability.md](durability.md#zeros-ahead-of-the-records)). After a synced append, the leader wakes this thread when half of the zeros are used. The leader does not wait for it.
+
 ### Invariants
 
 - The stage's leader holds the lock that a memtable switch takes, from the inserts to the publication. `Flush` cannot switch a memtable while writers fill it.

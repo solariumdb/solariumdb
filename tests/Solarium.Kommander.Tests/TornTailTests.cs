@@ -74,10 +74,11 @@ public sealed class TornTailTests : IDisposable
 
     // A synced write and an unsynced one, so the WAL file's last two records are theirs, then a copy
     // of the directory, the ledgers with it, taken while the WAL is still open: the files a kill
-    // leaves behind.
+    // leaves behind. Without zeros ahead of the records, so that a cut at the end of the file cuts the
+    // last record.
     private void WriteTwoRecordsAndCopy(EnvironmentScope scope)
     {
-        using SolariumWAL wal = Wals.Open(scope.Environment, Live, syncWrites: true);
+        using SolariumWAL wal = Wals.Open(scope.Environment, Live, syncWrites: true, new SolariumWalOptions { WalFillAheadBytes = 0 });
         Assert.Equal(RaftOperationStatus.Success, wal.Write([(Partition, [Row(1), Row(2), Row(3), Row(4)])]));
         Assert.Equal(RaftOperationStatus.Success, wal.Write([(Partition, [Row(5)])], sync: false));
         CopyDirectory(Path.Combine(Live, "wal"), Path.Combine(Crashed, "wal"));

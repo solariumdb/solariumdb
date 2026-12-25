@@ -95,7 +95,9 @@ public sealed class WalCrashTests(ITestOutputHelper output) : IDisposable
             if (!last)
                 environment.CrashAfter(random.Next(1, 3000), Path.Combine(next, "wal"), loss, new Random(random.Next()));
 
-            using (SolariumWAL wal = new(root, "wal", NullLogger<IRaft>.Instance, syncWrites: true, Small with { Environment = environment }))
+            // Every third seed fills the WAL files with zeros ahead of the records.
+            SolariumWalOptions options = Small with { Environment = environment, WalFillAheadBytes = seed % 3 == 0 ? 8 * 1024 : 0 };
+            using (SolariumWAL wal = new(root, "wal", NullLogger<IRaft>.Instance, syncWrites: true, options))
             {
                 if (generation > 0)
                 {

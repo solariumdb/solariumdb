@@ -130,6 +130,133 @@ public sealed class CheckpointPrefixTests : IDisposable
         Assert.Equal(-1, wal.GetLastCheckpoint(Partition));
     }
 
+    // A truncation inside the proven span takes rows away from it. The frontier falls to the cut, and new rows above
+    // the cut count only once their own markers arrive.
+    [Theory]
+    [MemberData(nameof(Environments.Available), MemberType = typeof(Environments))]
+    public void A_truncation_inside_the_proven_span_leaves_the_new_rows_above_the_cut_unproven(string environment)
+    {
+        using EnvironmentScope scope = Environments.Create(environment);
+        using SolariumWAL wal = Wals.Open(scope.Environment, _directory.Path);
+
+        ProposeAndCommit(wal, 1, 100);
+        Assert.Equal(RaftOperationStatus.Success, wal.TruncateLogsAfter(Partition, 60));
+
+        Write(wal, [.. Range(61, 80, 1, RaftLogType.Proposed)]);
+        Write(wal, Checkpoint(81));
+        Assert.Equal(-1, wal.GetLastCheckpoint(Partition));
+
+        Write(wal, [.. Range(61, 80, 1, RaftLogType.Committed)]);
+        Write(wal, Checkpoint(82));
+        Assert.Equal(82, wal.GetLastCheckpoint(Partition));
+    }
+
+    // The frontier stands at 61, below the cut, after it passed 41 to 60 on the word of the boundary at 100. The
+    // truncation removes the boundary and moves nothing but the last checkpoint.
+    [Theory]
+    [MemberData(nameof(Environments.Available), MemberType = typeof(Environments))]
+    public void A_truncation_that_only_lowers_the_last_checkpoint_leaves_the_frontier_no_word_on_the_prefix(string environment)
+    {
+        using EnvironmentScope scope = Environments.Create(environment);
+        using SolariumWAL wal = Wals.Open(scope.Environment, _directory.Path);
+        LeaveTheFrontierOnTheWordOfABoundary(wal);
+
+        Assert.Equal(RaftOperationStatus.Success, wal.TruncateLogsAfter(Partition, 80));
+        AssertThePrefixIsNotCertified(wal);
+    }
+
+    // The same truncation lands, and then its sync ledger write fails once. The second try finds no row to delete and
+    // no checkpoint to lower, so only the first one can end what the frontier proves.
+    [Theory]
+    [MemberData(nameof(Environments.Available), MemberType = typeof(Environments))]
+    public void A_truncation_that_only_lowered_the_last_checkpoint_and_failed_leaves_the_frontier_no_word_on_the_prefix(string environment)
+    {
+        using EnvironmentScope scope = Environments.Create(environment);
+        HookedEnvironment hooks = new(scope.Environment);
+        using SolariumWAL wal = Wals.Open(hooks, _directory.Path, syncWrites: true);
+        LeaveTheFrontierOnTheWordOfABoundary(wal);
+
+        int ledgerFlushes = 0;
+        hooks.FailingPaths = path => path.EndsWith(".kommander-sync-ledger", StringComparison.Ordinal) && Interlocked.Increment(ref ledgerFlushes) == 1;
+        hooks.FailFlushes = true;
+        Assert.Equal(RaftOperationStatus.Success, wal.TruncateLogsAfter(Partition, 80));
+        hooks.FailFlushes = false;
+        Assert.NotNull(wal.LastStorageFailureMessage);
+        Assert.Equal(0, wal.EngineReopenCount);
+        AssertThePrefixIsNotCertified(wal);
+    }
+
+    // The frontier proved the checkpoint row at 11, and the row goes. The rows committed there later are plain rows,
+    // so no checkpoint row is left for the next checkpoint to certify.
+    [Theory]
+    [MemberData(nameof(Environments.Available), MemberType = typeof(Environments))]
+    public void A_proven_checkpoint_row_that_is_removed_is_not_certified(string environment)
+    {
+        using EnvironmentScope scope = Environments.Create(environment);
+        foreach ((Removal removal, long lastRowLeft, long lastCheckpoint) in ((Removal, long, long)[])
+                 [(Removal.Truncation, 10, -1), (Removal.TruncatingBoundary, 5, 5), (Removal.PartitionDelete, 0, -1)])
+        {
+            using SolariumWAL wal = Wals.Open(scope.Environment, _directory.Combine(removal.ToString()));
+            LeaveACheckpointRowBelowTheFrontier(wal);
+
+            RaftOperationStatus status = removal switch
+            {
+                Removal.Truncation => wal.TruncateLogsAfter(Partition, lastRowLeft),
+                Removal.TruncatingBoundary => wal.InstallSnapshotBoundary(Partition, lastRowLeft, 2, sync: false).Status,
+                _ => wal.DeletePartitionWAL(Partition),
+            };
+            Assert.Equal(RaftOperationStatus.Success, status);
+            Assert.Equal(lastRowLeft, Math.Max(wal.GetMaxLog(Partition), 0));
+
+            ProposeAndCommit(wal, lastRowLeft + 1, 12);
+            Write(wal, Proposed(13));
+            Write(wal, Checkpoint(14));
+            Assert.True(lastCheckpoint == wal.GetLastCheckpoint(Partition), $"{removal} left the last checkpoint at {wal.GetLastCheckpoint(Partition)}, not {lastCheckpoint}");
+        }
+    }
+
+    // A boundary with a divergent term removes the rows above it, and rows written there later are new rows that need
+    // their own markers.
+    [Theory]
+    [MemberData(nameof(Environments.Available), MemberType = typeof(Environments))]
+    public void A_boundary_that_truncates_the_suffix_leaves_the_new_rows_above_it_unproven(string environment)
+    {
+        using EnvironmentScope scope = Environments.Create(environment);
+        using SolariumWAL wal = Wals.Open(scope.Environment, _directory.Path);
+
+        ProposeAndCommit(wal, 1, 100);
+        Assert.Equal((RaftOperationStatus.Success, true), wal.InstallSnapshotBoundary(Partition, 50, 2, sync: false));
+
+        Write(wal, [.. Range(51, 60, 1, RaftLogType.Proposed)]);
+        Write(wal, Checkpoint(61));
+        Assert.Equal(50, wal.GetLastCheckpoint(Partition));
+
+        Write(wal, [.. Range(51, 60, 1, RaftLogType.Committed)]);
+        Write(wal, Checkpoint(62));
+        Assert.Equal(62, wal.GetLastCheckpoint(Partition));
+    }
+
+    // The next occupant of a deleted partition id starts from an empty log. Nothing that the previous occupant proved
+    // counts for it: here it is a learner whose first rows are 11 to 20, above a gap.
+    [Theory]
+    [MemberData(nameof(Environments.Available), MemberType = typeof(Environments))]
+    public void A_partition_delete_ends_what_the_frontier_proved(string environment)
+    {
+        using EnvironmentScope scope = Environments.Create(environment);
+        using SolariumWAL wal = Wals.Open(scope.Environment, _directory.Path);
+
+        ProposeAndCommit(wal, 1, 100);
+        Assert.Equal(RaftOperationStatus.Success, wal.DeletePartitionWAL(Partition));
+
+        Write(wal, [.. Range(11, 20, 1, RaftLogType.Committed)]);
+        Write(wal, Checkpoint(21));
+        Assert.Equal(-1, wal.GetLastCheckpoint(Partition));
+
+        Write(wal, [.. Range(1, 10, 1, RaftLogType.Committed)]);
+        Write(wal, Checkpoint(22));
+        Assert.Equal(22, wal.GetLastCheckpoint(Partition));
+    }
+
     // The rows of the truncation are deleted, and then its sync ledger write fails once. The WAL goes on without a
     // reopen, and the second try finds no row to delete and no checkpoint to lower.
     [Theory]
@@ -267,6 +394,24 @@ public sealed class CheckpointPrefixTests : IDisposable
         Assert.Equal(102, wal.GetLastCheckpoint(Partition));
     }
 
+    // A Committed marker for a ProposedCheckpoint row of the same batch raises the frontier over it, and the row keeps
+    // its type. It is not resolved, so the frontier proves nothing about it.
+    [Theory]
+    [MemberData(nameof(Environments.Available), MemberType = typeof(Environments))]
+    public void A_proposed_checkpoint_that_a_marker_of_its_own_batch_passes_holds_the_next_checkpoint_back(string environment)
+    {
+        using EnvironmentScope scope = Environments.Create(environment);
+        using SolariumWAL wal = Wals.Open(scope.Environment, _directory.Path);
+
+        ProposeAndCommit(wal, 1, 9);
+        Write(wal, Row(10, RaftLogType.ProposedCheckpoint), Committed(10));
+        Assert.Equal(RaftLogType.ProposedCheckpoint, Assert.Single(wal.ReadLogsRange(Partition, 10, 1)).Type);
+
+        ProposeAndCommit(wal, 11, 20);
+        Write(wal, Checkpoint(21));
+        Assert.Equal(-1, wal.GetLastCheckpoint(Partition));
+    }
+
     // The frontier proved the checkpoint row at 11. A row that replaces it, here a Proposed row that reads as
     // Committed below the frontier, leaves no checkpoint row at 11 for the next checkpoint to certify.
     [Theory]
@@ -363,6 +508,35 @@ public sealed class CheckpointPrefixTests : IDisposable
         Assert.Equal(5 + 5 + 15 + 1, reopened.CheckpointIdsLookedUp);
     }
 
+    // The batch puts a checkpoint row below the frontier and one above a row that is not resolved. The check sees the
+    // lower one before the batch lands, and the last checkpoint rises to it.
+    [Theory]
+    [MemberData(nameof(Environments.Available), MemberType = typeof(Environments))]
+    public void A_checkpoint_row_below_the_frontier_in_the_batch_of_the_checkpoint_is_certified(string environment)
+    {
+        using EnvironmentScope scope = Environments.Create(environment);
+        using SolariumWAL wal = Wals.Open(scope.Environment, _directory.Path);
+
+        ProposeAndCommit(wal, 1, 30);
+        Write(wal, Checkpoint(25), Proposed(31), Checkpoint(32));
+        Assert.Equal(25, wal.GetLastCheckpoint(Partition));
+        Assert.Equal(1, wal.CheckpointIdsLookedUp);
+    }
+
+    // The frontier proved the checkpoint row at 11. A checkpoint that arrives late at 5 certifies its own prefix and
+    // nothing above it.
+    [Theory]
+    [MemberData(nameof(Environments.Available), MemberType = typeof(Environments))]
+    public void A_late_checkpoint_does_not_certify_a_checkpoint_row_above_it(string environment)
+    {
+        using EnvironmentScope scope = Environments.Create(environment);
+        using SolariumWAL wal = Wals.Open(scope.Environment, _directory.Path);
+        LeaveACheckpointRowBelowTheFrontier(wal);
+
+        Write(wal, Checkpoint(5));
+        Assert.Equal(5, wal.GetLastCheckpoint(Partition));
+    }
+
     // The boundary at 10 certifies 3 to 5, which have no row, and the marker of 6 passes them on its word. The
     // repair then finds the unresolved row at 8 below the leader's checkpoint row at 10 and lowers the last
     // checkpoint to -1, so nothing certifies 3 to 5 any more.
@@ -390,6 +564,135 @@ public sealed class CheckpointPrefixTests : IDisposable
         Assert.Equal(RaftLogType.Committed, Assert.Single(wal.ReadLogsRange(Partition, 8, 1)).Type);
         Write(wal, CheckpointOfALeader(9));
         Assert.Equal(-1, wal.GetLastCheckpoint(Partition));
+    }
+
+    // The first batch advances the frontier of partition 5 and puts a row below the frontier of partition 1, for which
+    // it has no marker. The second advances both. While the first waits for its WAL flush, the second holds the
+    // frontier lock of 1 and waits for that of 5, so the first must not ask for the lock of 1 while it holds 5.
+    [Theory]
+    [MemberData(nameof(Environments.Available), MemberType = typeof(Environments))]
+    public void A_batch_with_a_row_below_the_frontier_of_a_lower_partition_does_not_deadlock_with_one_that_advances_both(string environment)
+    {
+        const int higherPartition = 5;
+        using EnvironmentScope scope = Environments.Create(environment);
+        HookedEnvironment hooks = new(scope.Environment) { GatedPaths = path => path.EndsWith(".log", StringComparison.Ordinal) };
+
+        // Without zeros ahead of the records: their flush would pass for the first batch's.
+        SolariumWAL wal = Wals.Open(hooks, _directory.Path, syncWrites: true, new SolariumWalOptions { WalFillAheadBytes = 0 });
+        foreach (int partition in (int[])[Partition, higherPartition])
+        {
+            Assert.Equal(RaftOperationStatus.Success, wal.Write([(partition, [Proposed(1), Proposed(2)])]));
+            Assert.Equal(RaftOperationStatus.Success, wal.Write([(partition, [Committed(1)])]));
+        }
+
+        RaftOperationStatus[] statuses = [RaftOperationStatus.Pending, RaftOperationStatus.Pending];
+        Thread first = new(() => statuses[0] = wal.Write([(higherPartition, [Committed(2)]), (Partition, [Proposed(1)])])) { IsBackground = true };
+        Thread second = new(() => statuses[1] = wal.Write([(Partition, [Committed(2)]), (higherPartition, [Committed(2)])])) { IsBackground = true };
+
+        hooks.FlushStarted.Reset();
+        hooks.FlushGate.Reset();
+        bool blocked;
+        try
+        {
+            first.Start();
+            Assert.True(hooks.FlushStarted.Wait(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken));
+            second.Start();
+            blocked = SpinWait.SpinUntil(() => (second.ThreadState & ThreadState.WaitSleepJoin) != 0, TimeSpan.FromSeconds(30));
+        }
+        finally
+        {
+            hooks.FlushGate.Set();
+        }
+
+        // A deadlock leaves both threads in the WAL, whose Dispose would then wait for them, so the WAL is disposed
+        // only after they left it.
+        Assert.True(blocked, "the second batch did not wait for a frontier lock");
+        Assert.True(first.Join(TimeSpan.FromSeconds(30)) && second.Join(TimeSpan.FromSeconds(30)), "the two batches wait for each other's frontier lock");
+        Assert.Equal([RaftOperationStatus.Success, RaftOperationStatus.Success], statuses);
+        wal.Dispose();
+    }
+
+    // One thread proposes rows in small groups and then commits them, while another one writes checkpoints of the same
+    // partition, so a checkpoint often lands above a row that is absent or still Proposed. The last checkpoint must
+    // never cover a row whose commit marker was not written yet, and the last checkpoint of all covers every row.
+    [Theory]
+    [MemberData(nameof(Environments.Available), MemberType = typeof(Environments))]
+    public void A_checkpoint_that_races_appends_covers_only_committed_rows(string environment)
+    {
+        const int groups = 600;
+        const int rowsInGroup = 5;
+        using EnvironmentScope scope = Environments.Create(environment);
+        using SolariumWAL wal = Wals.Open(scope.Environment, _directory.Path);
+        long lastId = 0;
+
+        // The state of each id: 1 once its marker is on its way, or once it is a checkpoint row.
+        int[] resolved = new int[groups * rowsInGroup * 10];
+        Exception? failure = null;
+        Thread appends = new(() =>
+        {
+            try
+            {
+                long[] ids = new long[rowsInGroup];
+                for (int group = 0; group < groups; group++)
+                {
+                    for (int i = 0; i < rowsInGroup; i++)
+                    {
+                        ids[i] = Interlocked.Increment(ref lastId);
+                        Write(wal, Proposed(ids[i]));
+                    }
+
+                    foreach (long id in ids)
+                    {
+                        Volatile.Write(ref resolved[id], 1);
+                        Write(wal, Committed(id));
+                    }
+                }
+            }
+            catch (Exception e)
+            {
+                failure = e;
+            }
+        });
+        appends.Start();
+
+        int covered = 0;
+        int withheld = 0;
+        long previous = -1;
+        try
+        {
+            // Stops while there is room for every row: the checkpoints can be much faster than the appends.
+            while (appends.IsAlive && Volatile.Read(ref lastId) < resolved.Length - (groups * rowsInGroup) - 2)
+            {
+                long id = Interlocked.Increment(ref lastId);
+                Volatile.Write(ref resolved[id], 1);
+                Write(wal, Checkpoint(id));
+
+                long lastCheckpoint = wal.GetLastCheckpoint(Partition);
+                for (long below = Math.Max(previous, 0) + 1; below <= lastCheckpoint; below++)
+                    Assert.True(Volatile.Read(ref resolved[below]) == 1, $"the last checkpoint {lastCheckpoint} covers row {below} before its commit marker");
+
+                if (lastCheckpoint > previous)
+                    covered++;
+
+                if (lastCheckpoint < id)
+                    withheld++;
+
+                previous = lastCheckpoint;
+
+                // Lets a few rows land between two checkpoints.
+                Thread.Yield();
+            }
+        }
+        finally
+        {
+            appends.Join();
+        }
+
+        Assert.Null(failure);
+        Assert.True(covered > 0 && withheld > 0, $"{covered} checkpoints rose and {withheld} were withheld: the threads did not overlap");
+        long final = Interlocked.Increment(ref lastId);
+        Write(wal, Checkpoint(final));
+        Assert.Equal(final, wal.GetLastCheckpoint(Partition));
     }
 
     // Every way a row, the frontier, the checkpoint, the floor and the certificate can move, in random order.
@@ -481,6 +784,14 @@ public sealed class CheckpointPrefixTests : IDisposable
         Assert.True(outcomes[(int)Outcome.RoseToTheCheckpoint] > 200, counts);
         Assert.True(outcomes[(int)Outcome.RoseBehind] > 40, counts);
         Assert.True(outcomes[(int)Outcome.Withheld] > 200, counts);
+    }
+
+    // What can remove the rows that a frontier proved.
+    private enum Removal
+    {
+        Truncation,
+        TruncatingBoundary,
+        PartitionDelete,
     }
 
     // What one checked write did to the last checkpoint.
@@ -624,6 +935,25 @@ public sealed class CheckpointPrefixTests : IDisposable
     // none, from it.
     private static RaftLog CheckpointOfALeader(long id) =>
         new() { Id = id, Term = 1, Type = RaftLogType.CommittedCheckpoint, Time = new HLCTimestamp(1, 1_000 + id, 0), LogType = "chk" };
+
+    // Leaves rows 1 to 40 and 61, the boundary at 100, and the frontier at 61, with no row at 41 to 60.
+    private static void LeaveTheFrontierOnTheWordOfABoundary(SolariumWAL wal)
+    {
+        ProposeAndCommit(wal, 1, 40);
+        Assert.Equal((RaftOperationStatus.Success, false), wal.InstallSnapshotBoundary(Partition, 100, 1, sync: false));
+        ProposeAndCommit(wal, 61, 61);
+    }
+
+    // After a truncation took the boundary of LeaveTheFrontierOnTheWordOfABoundary away: no checkpoint is left, and
+    // more commits above the hole do not let the next one certify it.
+    private static void AssertThePrefixIsNotCertified(SolariumWAL wal)
+    {
+        Assert.Equal(-1, wal.GetLastCheckpoint(Partition));
+        ProposeAndCommit(wal, 62, 70);
+        Assert.Equal(RaftLogType.Committed, Assert.Single(wal.ReadLogsRange(Partition, 70, 1)).Type);
+        Write(wal, Checkpoint(71));
+        Assert.Equal(-1, wal.GetLastCheckpoint(Partition));
+    }
 
     // Leaves rows 1 to 60 and the commit frontier at 80, with no row at 61 to 80.
     private static void LeaveTheFrontierAboveAHole(SolariumWAL wal, bool checkpointBelowTheHole, Action? beforeTheTruncation = null)

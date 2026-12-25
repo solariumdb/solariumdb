@@ -48,6 +48,7 @@ RocksDB is the reference behavior. A deliberate difference is listed on this pag
 
 - **Rate limiter.** It paces writes only, as RocksDB's default mode. There is no `kReadsOnly`, `kAllIo` or `rate_limiter_priority`. Flushes of a replay in `Open` are not paced. Fairness serves the compactions first on each tenth refill, where RocksDB draws at random.
 - **WAL sync.** There is no `wal_bytes_per_sync`, since the WAL syncs complete groups.
+- **WAL blocks.** `WalFillAheadBytes` writes zeros ahead of the records, so that the sync of a record does not commit file system metadata. It is off by default, except in `SolariumWAL`. RocksDB gets the same effect when it overwrites old log files (`recycle_log_file_num`). That needs a log number in each record, to tell the new records from the old ones. By default, RocksDB reserves blocks for the log with `fallocate`. The first write to a reserved block still changes metadata.
 - **Delayed write rate.** It is fixed. RocksDB adapts it to the compaction backlog.
 - **Stall conditions.** Only the level 0 file count slows or stops writes. There is no `soft_pending_compaction_bytes_limit` and no `WriteOptions.no_slowdown`.
 - **`Flush` during a stall** does not wait for the stall to clear. RocksDB's `Flush` waits by default (`allow_write_stall` false).

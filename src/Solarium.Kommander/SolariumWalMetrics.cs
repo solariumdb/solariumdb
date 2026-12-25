@@ -104,7 +104,7 @@ public static class SolariumWalMetrics
             "raft.wal.alive_log_bytes",
             static () => Measure(static wal => wal.GetAliveWriteAheadLogBytes()),
             unit: "By",
-            description: "Bytes of write-ahead .log files alive in the Raft-log engine directory, which a restart replays. Bounded by SolariumWalOptions.MaxTotalWalSizeFlushUnits.");
+            description: "Bytes of log in the write-ahead .log files alive in the Raft-log engine directory, which a restart replays. Bounded by SolariumWalOptions.MaxTotalWalSizeFlushUnits.");
 
         Meter.CreateObservableCounter(
             "raft.wal.sync_ledger_flushes_total",

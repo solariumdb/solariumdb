@@ -32,6 +32,24 @@ public sealed record DbOptions
     public long MaxTotalWalSize { get; init; }
 
     /// <summary>
+    /// How many bytes of zeros a thread of the database keeps after the last record of the current WAL file,
+    /// so that a synced write needs no change of the file's length or blocks, and its flush no commit of the
+    /// file system's journal. It writes them when less than half of them are left. This helps synced writes on
+    /// a file system that writes in place, such as ext4; a copy-on-write one, such as Btrfs, ZFS or APFS,
+    /// allocates blocks for each write anyway, so there is less to gain. 8 MiB is a size to start from. Default: 0,
+    /// no zeros, and the file grows with each append. Must not be negative.
+    /// </summary>
+    /// <remarks>
+    /// The log is written twice, once as zeros, and the current file can take up to this much space more than
+    /// its records. Only synced writes ask for zeros. The zeros are cut when the file stops being the current
+    /// one and at the close; a crash leaves them, and the next open cuts them as it cuts a torn tail. What a
+    /// write survives does not change. When a write of zeros fails, as on a full disk, that file grows with its
+    /// appends again. RocksDB has no such option: it overwrites old log files instead
+    /// (<c>recycle_log_file_num</c>).
+    /// </remarks>
+    public long WalFillAheadBytes { get; init; }
+
+    /// <summary>
     /// The rate, in bytes per second, that writes slow down to while a column family's level 0 holds
     /// <see cref="ColumnFamilyOptions.Level0SlowdownWritesTrigger"/> files. Default: 16 MiB/s, the
     /// rate RocksDB gives a <c>delayed_write_rate</c> of 0. Must be positive.

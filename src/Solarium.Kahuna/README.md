@@ -32,6 +32,10 @@ options.StorageProviders.Register(new SolariumWalProvider());
 environment (Linux only; `EmbeddedKahunaOptions.ExtensionOptions` in code). `default`, or no setting, keeps the
 default environment, and an unknown `solarium.` setting stops the node at startup.
 
+The Raft log keeps 8 MiB of zeros ahead of its records, so that the flush of a synced write commits no file system
+metadata. This helps most on a file system that writes in place, such as ext4.
+`--extension-option solarium.wal-fill-ahead-mb` sets another size, and 0 turns the zeros off.
+
 `--storage-compaction-rate-mbps` paces the store's flush and compaction writes with a Solarium `RateLimiter`
 and runs `max(2, CPUs / 2)` compactions at once; `--storage-max-background-compactions` sets that count. With
 neither, the store runs one compaction at a time, unpaced. Choose a rate of about a third to half of what the
@@ -42,13 +46,14 @@ and `--storage-shared-memtable-budget-mb` one `WriteBufferManager` for their mem
 when both are set. 0, the default for each, keeps them apart. Size the budget above 256 MiB, two of the WAL's
 shard memtables, or the WAL warns at open.
 
-It needs Kahuna 1.21.4 or later: 1.13.4 brought the public storage contract (`IPersistenceBackend`,
+It needs Kahuna 1.22.1 or later: 1.13.4 brought the public storage contract (`IPersistenceBackend`,
 `IPersistenceBackendProvider`, `IWalProvider`), 1.14.1 the two compaction settings, 1.14.2 the shared
 cache and memtable budget, 1.14.4 the `--extension-option` settings, 1.15.3 the storage-damage contract,
 1.15.4 Kommander 1.13.2, 1.16.4 the count of deleted keys the revision prune releases, 1.19.3
-Kommander 1.16 and the removal of the durability floors at a restore, and 1.21.4 Kommander 1.16.14 (a last
-checkpoint only over committed entries), the node clock and the counters of the heads that a scan passed. The server's
-`Kahuna.Core` must be at least the version this package references.
+Kommander 1.16 and the removal of the durability floors at a restore, 1.21.4 Kommander 1.16.14 (a last
+checkpoint only over committed entries), the node clock and the counters of the heads that a scan passed, and 1.22.1
+Kommander 1.17.2 (a limit on how far a received timestamp moves the clock of a node). The server's `Kahuna.Core` must
+be at least the version this package references.
 
 The store implements Kahuna's storage-damage contract, as the RocksDB backend does. Damage to its files
 (`SolariumException.IsCorruption`) fail-stops it: every later operation throws `StorageCorruptionException`,

@@ -123,6 +123,21 @@ public sealed class LostSyncedWriteTests : IDisposable
         Assert.Contains("lost synced writes", ((IWAL)reopened).GetLostSyncedWritesReason(Partition));
     }
 
+    // The flush after the last row lists a table that ends at the last sequence number, while the rows of the shard are
+    // in the WAL file alone. The database then starts from a number as high as the ledger's, whatever the cut took, so
+    // the ledger alone would report nothing. The table proves the loss, and the database refuses to open.
+    [Theory]
+    [MemberData(nameof(Environments.Available), MemberType = typeof(Environments))]
+    public void A_wal_file_cut_below_the_flush_of_another_family_refuses_the_open(string environment)
+    {
+        using EnvironmentScope scope = Environments.Create(environment);
+        WriteSyncedRows(scope, flushMetadataAfter: Total);
+        CutNewestWalFile(length => length / 2);
+
+        SolariumException refused = Assert.Throws<SolariumException>(() => Wals.Open(scope.Environment, Root, syncWrites: true));
+        Assert.True(refused.IsCorruption);
+    }
+
     // Solarium's manifest lists every live WAL file, so a deleted one is found by the database itself, which refuses
     // to open rather than open short: corruption, not a loss to repair, where RocksDB opens on its tables alone.
     [Theory]

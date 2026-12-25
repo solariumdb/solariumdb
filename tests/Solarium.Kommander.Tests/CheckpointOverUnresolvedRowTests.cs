@@ -18,7 +18,7 @@ namespace Solarium.Kommander.Tests;
 /// and then stored the checkpoint at 5 used to record 5, and its next restart skipped row 4 for good. Three rules
 /// close it: a checkpoint rises only to the highest checkpoint row with a resolved prefix, a restore lowers one
 /// that an earlier release raised wrongly, and an installed snapshot boundary leaves no unresolved row below it.
-/// Ported from Kommander's <c>TestCheckpointOverUnresolvedRow</c> at commit 1ebe7d0, unchanged at 9fb2d7c, on
+/// Ported from Kommander's <c>TestCheckpointOverUnresolvedRow</c> at commit 1ebe7d0, unchanged at e4ab75b, on
 /// every storage environment in place of Kommander's three stores.
 /// </summary>
 public sealed class CheckpointOverUnresolvedRowTests : IDisposable

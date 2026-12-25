@@ -178,6 +178,8 @@ public sealed class SolariumDb : IDisposable
     // Versions, WAL files, the manifest and the flush queue: under _stateLock.
     private readonly object _stateLock = new();
     private readonly List<WalFile> _walFiles = [];   // oldest first; the last one is the current one
+    private readonly bool _fillWal;          // each WAL file has a handle for the zeros after its records
+    private readonly WalFiller? _walFiller;  // null: DbOptions.WalFillAheadBytes is 0
     private readonly Queue<(ColumnFamily Family, MemTable MemTable)> _flushQueue = new();
     private readonly Thread _flushThread;
     private bool _rotateWal;
@@ -259,6 +261,7 @@ public sealed class SolariumDb : IDisposable
         _compactionStarting = options.CompactionStarting;
         _delayedWriteRate = options.DelayedWriteRate;
         _maxGroupBytes = options.MaxWriteBatchGroupSizeBytes;
+        _fillWal = options.WalFillAheadBytes > 0;
 
         // Twice the cap of a group, as the leader's own buffer (AppendGroup): a caller that cuts its
         // batches at about the cap goes a little past it, and those records must not miss the pool.
@@ -304,6 +307,9 @@ public sealed class SolariumDb : IDisposable
             throw;
         }
 
+        if (_fillWal)
+            _walFiller = new WalFiller(options.WalFillAheadBytes, WalFillFlushFailed);
+
         _flushThread = new Thread(FlushLoop) { Name = "solarium-flush", IsBackground = true };
         _flushThread.Start();
         _compactionThreads = new Thread[options.MaxBackgroundCompactions];
@@ -336,6 +342,9 @@ public sealed class SolariumDb : IDisposable
 
         if (options.DbWriteBufferSize < 0)
             throw new ArgumentException($"DbWriteBufferSize ({options.DbWriteBufferSize}) must not be negative.", nameof(options));
+
+        if (options.WalFillAheadBytes < 0)
+            throw new ArgumentException($"WalFillAheadBytes ({options.WalFillAheadBytes}) must not be negative.", nameof(options));
 
         string directory = Path.GetFullPath(path);
         IStorageEnvironment environment = options.Environment;
@@ -668,6 +677,13 @@ public sealed class SolariumDb : IDisposable
         }
     }
 
+    /// <summary>
+    /// The fills of the WAL files with zeros so far (<see cref="DbOptions.WalFillAheadBytes"/>): those that
+    /// wrote zeros, the bytes of zeros they wrote, and those that ended at a failed write. Zeros when the
+    /// option is 0.
+    /// </summary>
+    internal (long Fills, long Bytes, long FailedWrites) WalFills() => _walFiller?.Counts ?? default;
+
     /// <summary>The column family called <paramref name="name"/>. Throws <see cref="KeyNotFoundException"/> when there is none.</summary>
     public ColumnFamily GetColumnFamily(string name)
     {
@@ -703,6 +719,11 @@ public sealed class SolariumDb : IDisposable
     /// <c>block-cache-pinned-usage</c> are the family's <see cref="ColumnFamilyOptions.BlockCache"/>'s
     /// <see cref="Cache.Capacity"/>, <see cref="Cache.Usage"/> and <see cref="Cache.PinnedUsage"/>, for every database
     /// and family that shares it; null when the family has no block cache, as in RocksDB.
+    /// <para>
+    /// <c>solarium.live-wal-files-size</c>, with Solarium's prefix because RocksDB has no such property, is the
+    /// bytes of log in the live WAL files, the same for every family: what a reopen replays. The files can be
+    /// longer, by the zeros of <see cref="DbOptions.WalFillAheadBytes"/>.
+    /// </para>
     /// </summary>
     /// <exception cref="ObjectDisposedException">The database is disposed.</exception>
     public string? GetProperty(string name, ColumnFamily? family = null)
@@ -712,10 +733,14 @@ public sealed class SolariumDb : IDisposable
         ThrowIfDisposed();
 
         const string Prefix = "rocksdb.";
-        if (!name.StartsWith(Prefix, StringComparison.Ordinal))
+        long? value;
+        if (name == "solarium.live-wal-files-size")
+            value = LiveWalFilesSize();
+        else if (name.StartsWith(Prefix, StringComparison.Ordinal))
+            value = IntegerProperty(name[Prefix.Length..], target);
+        else
             return null;
 
-        long? value = IntegerProperty(name[Prefix.Length..], target);
         return value?.ToString(CultureInfo.InvariantCulture);
     }
 
@@ -737,6 +762,14 @@ public sealed class SolariumDb : IDisposable
 
             return files;
         }
+    }
+
+    // The current file from its log, which counts the header of a file with no record yet, as the
+    // length of a replayed file does.
+    private long LiveWalFilesSize()
+    {
+        lock (_stateLock)
+            return _walFiles.Sum(file => file.Log?.Length ?? file.Length);
     }
 
     private long? IntegerProperty(string name, ColumnFamily family)
@@ -1751,6 +1784,8 @@ public sealed class SolariumDb : IDisposable
         // after the leader that wrote these fields gave its leadership up under _writeLock.
         wal.LastSequence = sequence;
         wal.Length = wal.Log!.Length;
+        if (sync)
+            _walFiller?.Appended(wal.Log);
 
         long turn = _pipelined ? ++_assignedTurn : 0;
         _handOffFrom = EndStage(AppendStage, stamp);
@@ -2810,11 +2845,13 @@ public sealed class SolariumDb : IDisposable
 
         long expected = 0;   // the first sequence number the next record must have; 0 before the first record
         long flushed = _lastSequence;
+        long live = 0;       // the last sequence number in the files that the manifest lists; 0 before their first record
 
         for (int i = 0; i < numbers.Length; i++)
         {
             WalFile wal = new(numbers[i], WalPath(numbers[i]));
             bool newest = i == numbers.Length - 1;
+            bool listed = _manifest.WalNumbers.Contains(wal.Number);
 
             // The log owns the file only once Open returns. Damage, or a record that Replay refuses,
             // throws before that, and the file must not stay open: a handle on Windows blocks the
@@ -2823,7 +2860,7 @@ public sealed class SolariumDb : IDisposable
             WriteAheadLog opened;
             try
             {
-                opened = WriteAheadLog.Open(file, Replay, tolerateTornTail: newest);
+                opened = WriteAheadLog.Open(file, Replay, tolerateTornTail: newest, newest ? RefuseLostTail : null);
             }
             catch (SolariumException e)
             {
@@ -2870,6 +2907,9 @@ public sealed class SolariumDb : IDisposable
                 }
 
                 expected = sequence;
+                if (listed)
+                    live = sequence - 1;
+
                 wal.LastSequence = sequence - 1;
                 _lastSequence = Math.Max(_lastSequence, sequence - 1);
 
@@ -2887,6 +2927,20 @@ public sealed class SolariumDb : IDisposable
                         FlushDuringReplay(family);
                 }
             }
+        }
+
+        // A flush makes every WAL record so far durable before the manifest names its table (SyncCurrentWal), and
+        // the manifest drops a WAL file only when tables hold all its data. So the listed files reach the newest
+        // sequence number in a table. Files that end before it lost records after their flush, also when the cut is
+        // between two records, where the log itself shows no damage. The table holds the records of its own family
+        // only, so those of the others are gone, and the next write would leave a gap that no later open accepts.
+        // Files without a record show nothing: a new file has none until the first write.
+        void RefuseLostTail()
+        {
+            if (live > 0 && live < flushed)
+                throw SolariumException.Corruption(
+                    $"The WAL in '{_directory}' ends at sequence number {live}, but an SSTable holds sequence number {flushed}, and the WAL was flushed through it before that table was listed. " +
+                    "No crash explains this; the database refuses to open rather than drop the writes between them.");
         }
     }
 
@@ -2937,18 +2991,33 @@ public sealed class SolariumDb : IDisposable
     {
         long number = _manifest.NextFileNumber++;
         IStorageFile file = _environment.OpenFile(WalPath(number));
+        IStorageFile? fillFile = null;
         WriteAheadLog log;
         try
         {
-            log = WriteAheadLog.Create(file);
+            fillFile = _fillWal ? _environment.OpenFile(WalPath(number)) : null;
+            log = WriteAheadLog.Create(file, fillFile);
         }
         catch
         {
+            fillFile?.Dispose();
             file.Dispose();
             throw;
         }
 
         _walFiles.Add(new WalFile(number, WalPath(number)) { Log = log });
+    }
+
+    // On the filling thread, with no lock held: a flush of the zeros after the WAL's records failed. It
+    // covers records too, so writes stop, as after any failed flush of the WAL.
+    private void WalFillFlushFailed(Exception e)
+    {
+        SolariumException failure = new($"A flush of the current WAL file in '{_directory}', after zeros were written ahead of its records, failed, so the database accepts no more writes.", e);
+        lock (_stateLock)
+        {
+            Interlocked.CompareExchange(ref _failure, failure, null);
+            Monitor.PulseAll(_stateLock);
+        }
     }
 
     // Under the state lock. A loop over a handful of files, once per write group.
@@ -3000,8 +3069,9 @@ public sealed class SolariumDb : IDisposable
         WaitForMemTableStages();
         try
         {
-            // Flushed before the next file starts, so only the newest file can have a torn tail.
-            current.Log!.Flush();
+            // Flushed before the next file starts, and cut to its records if zeros follow them, so only the
+            // newest file can have a torn tail or zeros at its end.
+            current.Log!.Finish();
             StartWalFile();
             current.Log.Dispose();
             current.Log = null;
@@ -3126,20 +3196,23 @@ public sealed class SolariumDb : IDisposable
 
         // Unsynced writes survive a power loss after a clean close: one flush of the current WAL
         // file, the only one that can hold unflushed records. RocksDB's close leaves them to the OS.
+        // Zeros after its records are cut first, so a closed database holds nothing but its data.
         // A failure is reported after the files and the lock are released, so the close completes.
         Exception? walFlush = null;
         try
         {
             if (Volatile.Read(ref _failure) is null)
-                _walFiles[^1].Log?.Flush();
+                _walFiles[^1].Log?.Finish();
         }
         catch (Exception e)
         {
             walFlush = e;
         }
 
+        // The files first: closing a log ends a fill in progress, and the filler waits for its thread.
         ReleaseMemTables();
         CloseFiles();
+        _walFiller?.Dispose();
         CloseVersions();
         _lock.Dispose();
         if (walFlush is not null)

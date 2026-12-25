@@ -2,7 +2,7 @@
 
 A write-ahead log for [Kommander](https://github.com/kahunakv/kommander), the Raft library, on Solarium: an embedded key-value store for .NET, written in C#, whose API and semantics follow RocksDB's. `SolariumWAL` implements Kommander's `IWAL`, so a node passes it to `RaftManager` where it passes `RocksDbWAL`, with no change to Kommander and no native library to ship.
 
-It targets Kommander 1.16.14 on .NET 10 and .NET 11. The on-disk format may still change before version 1.0.
+It targets Kommander 1.17.2 on .NET 10 and .NET 11. The on-disk format may still change before version 1.0.
 
 ## Use
 
@@ -60,6 +60,7 @@ Crash tests cut a WAL at random storage operations of a random Kommander workloa
 | `ShardMaxWriteBufferNumber` | 3 | Memtables a shard holds before writes wait for a flush; at least 2. |
 | `ShardLevel0FileNumCompactionTrigger`, `ShardLevel0SlowdownWritesTrigger`, `ShardLevel0StopWritesTrigger` | 8, 28, 44 | The level 0 triggers. A partition that owns its shard writes files that do not overlap, so they move to the sorted level without a rewrite. |
 | `MaxTotalWalSizeFlushUnits` | 2 | The cap on the WAL files, in flush units: past it, the shards that keep the oldest WAL file are flushed. 0 leaves Solarium's default. |
+| `WalFillAheadBytes` | 8 MiB | The zeros a thread writes ahead of the WAL's records, so that the flush of a synced write commits no file system metadata. Only with `syncWrites`. The default is a sixteenth of `ShardWriteBufferSizeBytes`, at most 8 MiB, and none below 256 KiB. 0 turns them off. |
 | `Environment` | the default environment | Where the files go. |
 | `TickSource` | the system clock | The clock of the failure log cadence and the probe interval. |
 

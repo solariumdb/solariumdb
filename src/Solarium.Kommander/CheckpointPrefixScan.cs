@@ -1,7 +1,6 @@
 // Ported from Kommander's CheckpointPrefixScan (https://github.com/kahunakv/kommander,
-// Kommander/WAL/CheckpointPrefixScan.cs at commit 1ebe7d0, unchanged at 9fb2d7c, which set 1.16.14), MIT License,
+// Kommander/WAL/CheckpointPrefixScan.cs at commit b67099b, unchanged at e4ab75b, which set 1.17.2), MIT License,
 // Copyright (c) 2025 Andres Gutierrez. Kommander keeps the type internal, so SolariumWAL has its own copy.
-// PassProvenRows is new: it lets SolariumWAL pass the rows that its commit frontier proved without reading them.
 
 using Kommander.Data;
 using Kommander.WAL;

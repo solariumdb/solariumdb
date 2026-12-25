@@ -373,6 +373,75 @@ public sealed class SolariumWalTests : IDisposable
         Assert.Contains("<missing>", error.Message);
     }
 
+    // The zeros ahead of the records are not log: the gauge reports the same bytes while they are in the file and
+    // after the close, which cuts them. A reopen reads every entry.
+    [Theory]
+    [MemberData(nameof(Environments.Available), MemberType = typeof(Environments))]
+    public void The_zeros_ahead_of_the_records_do_not_count_as_log_and_are_gone_after_the_close(string environment)
+    {
+        const long Ahead = 1 << 20;
+        using EnvironmentScope scope = Environments.Create(environment);
+        SolariumWalOptions options = SolariumWalOptions.Default with { WalFillAheadBytes = Ahead };
+        long log;
+        using (SolariumWAL wal = Wals.Open(scope.Environment, _directory.Path, syncWrites: true, options))
+        {
+            Assert.Equal(RaftOperationStatus.Success, wal.Write([(1, Range(1, 20, 1, RaftLogType.Committed, new byte[512]))]));
+            Wals.WaitUntil(() => wal.DatabaseForTesting.WalFills().Fills, fills => fills > 0, TimeSpan.FromSeconds(30));
+            Assert.True(FileBytes() >= Ahead);
+            log = wal.GetAliveWriteAheadLogBytes();
+            Assert.InRange(log, 20 * 512, 64 * 1024);
+        }
+
+        Assert.Equal(log, FileBytes());
+        using SolariumWAL reopened = Wals.Open(scope.Environment, _directory.Path, syncWrites: true, options);
+        Assert.Equal(20, reopened.GetMaxLog(1));
+        Assert.Null(reopened.GetLostSyncedWritesReason(1));
+
+        long FileBytes() => new DirectoryInfo(Path.Combine(_directory.Path, "wal")).GetFiles("*.log").Sum(file => file.Length);
+    }
+
+    // A WAL file is about as large as a shard memtable, so the zeros follow its size unless the host sets them.
+    [Theory]
+    [InlineData(128L << 20, 8L << 20)]
+    [InlineData(1L << 30, 8L << 20)]
+    [InlineData(16L << 20, 1L << 20)]
+    [InlineData(4L << 20, 256L << 10)]
+    [InlineData((4L << 20) - 16, 0)]
+    [InlineData(16L << 10, 0)]
+    public void The_zeros_ahead_of_the_records_follow_the_memtable_size_until_they_are_set(long memtable, long ahead)
+    {
+        SolariumWalOptions options = SolariumWalOptions.Default with { ShardWriteBufferSizeBytes = memtable };
+        Assert.Equal(ahead, options.WalFillAheadBytes);
+        Assert.Equal(0, (options with { WalFillAheadBytes = 0 }).WalFillAheadBytes);
+        Assert.Equal(5, (new SolariumWalOptions { WalFillAheadBytes = 5 } with { ShardWriteBufferSizeBytes = memtable }).WalFillAheadBytes);
+    }
+
+    // Without a setting, a WAL with synced writes has the zeros, and one without them never writes any.
+    [Theory]
+    [MemberData(nameof(Environments.Available), MemberType = typeof(Environments))]
+    public void The_default_options_write_zeros_ahead_for_synced_writes_only(string environment)
+    {
+        using EnvironmentScope scope = Environments.Create(environment);
+        using (SolariumWAL synced = Wals.Open(scope.Environment, _directory.Combine("synced"), syncWrites: true))
+        {
+            Assert.Equal(RaftOperationStatus.Success, synced.Write([(1, [Committed(1)])]));
+
+            // A record that lands before the first zeros takes the place of some of them.
+            long zeros = (8 << 20) - synced.GetAliveWriteAheadLogBytes();
+            Wals.WaitUntil(() => synced.DatabaseForTesting.WalFills().Bytes, bytes => bytes >= zeros, TimeSpan.FromSeconds(30));
+        }
+
+        using SolariumWAL unsynced = Wals.Open(scope.Environment, _directory.Combine("unsynced"), syncWrites: false);
+        Assert.Equal(RaftOperationStatus.Success, unsynced.Write([(1, Range(1, 200, 1, RaftLogType.Committed, new byte[512]))]));
+        long log = unsynced.GetAliveWriteAheadLogBytes();
+        Assert.Equal(log, new DirectoryInfo(_directory.Combine("unsynced/wal")).GetFiles("*.log").Sum(file => file.Length));
+        Assert.Equal((0, 0, 0), unsynced.DatabaseForTesting.WalFills());
+    }
+
+    [Fact]
+    public void A_negative_fill_of_the_wal_files_is_refused() =>
+        Assert.Throws<ArgumentOutOfRangeException>(() => Wals.Open(DefaultStorageEnvironment.Instance, _directory.Path, options: new SolariumWalOptions { WalFillAheadBytes = -1 }));
+
     // The diagnostics readers report live figures while the database holds data, and 0 once it is
     // closed, except the WAL bytes, which are the files on disk: what a reopen would replay. Solarium
     // starts a new WAL file at the first write after a flush, not at the flush as RocksDB does, so

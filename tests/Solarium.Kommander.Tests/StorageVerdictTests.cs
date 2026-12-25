@@ -164,8 +164,10 @@ public sealed class StorageVerdictTests : IDisposable
             await JoinAll();
             RaftManager leader = await WaitForLeader(UserPartition);
             long[] before = new long[Nodes];
+
+            // The end of the records, which the length of the file is not while zeros follow them.
             for (int i = 0; i < Nodes; i++)
-                before[i] = NewestWalFile(EngineDirectory(i)).Length;
+                before[i] = ((SolariumWAL)_nodes[i]!.WalAdapter).GetAliveWriteAheadLogBytes();
 
             for (int i = 1; i <= total; i++)
                 Assert.True((await leader.ReplicateLogs(UserPartition, "Greeting", "Hello World"u8.ToArray(), cancellationToken: TestContext.Current.CancellationToken)).Success);

@@ -1,5 +1,5 @@
 // Copied without changes from Kommander (https://github.com/kahunakv/kommander), MIT License,
-// Copyright (c) 2025 Andres Gutierrez: Kommander.Tests/TestTempDirectories.cs at commit 9fb2d7c, which set 1.16.14.
+// Copyright (c) 2025 Andres Gutierrez: Kommander.Tests/TestTempDirectories.cs at commit e4ab75b, which set 1.17.2.
 // The copied conformance suite takes its data directories from it.
 
 

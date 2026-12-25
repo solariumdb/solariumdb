@@ -8,7 +8,7 @@ things that a Kahuna node stores, and the node does not need the native RocksDB 
 | `--storage solarium` | `SolariumPersistenceBackendProvider` | The key-value and lock data, through `SolariumPersistenceBackend` |
 | `--wal-storage solarium` | `SolariumWalProvider` | The Raft log, through `SolariumWAL` ([Solarium.Kommander](kommander.md)) |
 
-It needs Kahuna 1.21.4 or later.
+It needs Kahuna 1.22.1 or later.
 
 ## Use it
 
@@ -46,6 +46,7 @@ options.StorageProviders.Register(new SolariumWalProvider());
 | `--storage-shared-cache-mb` | 0 | One `Cache` for the index and filter blocks of the WAL and the store, pinned at level 0. |
 | `--storage-shared-memtable-budget-mb` | 0 | One `WriteBufferManager` for the memtables of the WAL and the store. |
 | `--extension-option solarium.environment` | `default` | The storage environment: `default` or `io_uring`. |
+| `--extension-option solarium.wal-fill-ahead-mb` | 8 | The `WalFillAheadBytes` of the Raft log, in MiB (see [kommander.md](kommander.md#options)). 0 turns it off. The store does not use it. |
 
 ### Compaction rate
 

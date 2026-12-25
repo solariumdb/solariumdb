@@ -10,6 +10,11 @@ namespace Solarium.Kommander;
 /// </summary>
 public sealed record SolariumWalOptions
 {
+    private const long MostFillAheadBytes = 8L * 1024 * 1024;
+    private const long LeastFillAheadBytes = 256 * 1024;
+
+    private readonly long? _walFillAheadBytes;   // null: not set, so WalFillAheadBytes follows ShardWriteBufferSizeBytes
+
     /// <summary>The options of a WAL that sets nothing.</summary>
     public static SolariumWalOptions Default { get; } = new();
 
@@ -41,6 +46,32 @@ public sealed record SolariumWalOptions
     /// does not keep every WAL file. 0 leaves Solarium's default. Default: 2.
     /// </summary>
     public int MaxTotalWalSizeFlushUnits { get; init; } = 2;
+
+    /// <summary>
+    /// The bytes of zeros that a thread keeps after the last record of the current WAL file
+    /// (<see cref="DbOptions.WalFillAheadBytes"/>), so that the flush of a synced write commits no file system
+    /// metadata. It has an effect only with <c>syncWrites</c>, and helps most on a file system that writes in place,
+    /// such as ext4. The sync ledger's own flush stays as it is. 0 turns it off. Default: a sixteenth of
+    /// <see cref="ShardWriteBufferSizeBytes"/>, at most 8 MiB, which is 8 MiB at the default size.
+    /// </summary>
+    /// <remarks>
+    /// A WAL file is about as large as a shard memtable, so the default keeps the zeros a small part of it. Below 256
+    /// KiB the default is 0: the zeros would run out every few writes, and each filling is a flush of its own.
+    /// <c>RocksDbWAL</c> avoids the same commits, also by default, when it writes over old log files.
+    /// </remarks>
+    public long WalFillAheadBytes
+    {
+        get
+        {
+            if (_walFillAheadBytes is { } set)
+                return set;
+
+            long ahead = Math.Min(MostFillAheadBytes, ShardWriteBufferSizeBytes / 16);
+            return ahead < LeastFillAheadBytes ? 0 : ahead;
+        }
+
+        init => _walFillAheadBytes = value;
+    }
 
     /// <summary>
     /// The most compactions that run at once (<see cref="DbOptions.MaxBackgroundCompactions"/>). Default:

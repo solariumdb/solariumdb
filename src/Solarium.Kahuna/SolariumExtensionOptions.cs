@@ -1,4 +1,6 @@
+using System.Globalization;
 using Solarium.IoUring;
+using Solarium.Kommander;
 using Solarium.Storage;
 
 namespace Solarium.Kahuna;
@@ -16,6 +18,13 @@ internal static class SolariumExtensionOptions
     /// </summary>
     public const string EnvironmentKey = "solarium.environment";
 
+    /// <summary>
+    /// The zeros that the node's Solarium WAL keeps after its last record, in MiB
+    /// (<see cref="SolariumWalOptions.WalFillAheadBytes"/>, whose default applies without the setting): a whole
+    /// number, 0 for none. The store does not use it.
+    /// </summary>
+    public const string WalFillAheadKey = "solarium.wal-fill-ahead-mb";
+
     private const string Prefix = "solarium.";
 
     // One io_uring environment, and so one reactor thread, for every Solarium database of the process. It lives as
@@ -31,8 +40,8 @@ internal static class SolariumExtensionOptions
     public static IStorageEnvironment Environment(IReadOnlyDictionary<string, string> options)
     {
         foreach (string key in options.Keys)
-            if (key.StartsWith(Prefix, StringComparison.Ordinal) && key != EnvironmentKey)
-                throw new ArgumentException($"--extension-option {key} is not a Solarium setting; the only one is {EnvironmentKey}.", nameof(options));
+            if (key.StartsWith(Prefix, StringComparison.Ordinal) && key != EnvironmentKey && key != WalFillAheadKey)
+                throw new ArgumentException($"--extension-option {key} is not a Solarium setting; the settings are {EnvironmentKey} and {WalFillAheadKey}.", nameof(options));
 
         if (!options.TryGetValue(EnvironmentKey, out string? environment) || environment == "default")
             return DefaultStorageEnvironment.Instance;
@@ -44,5 +53,18 @@ internal static class SolariumExtensionOptions
             throw new PlatformNotSupportedException($"--extension-option {EnvironmentKey}=io_uring needs Linux with io_uring, and this machine cannot create an io_uring ring.");
 
         return IoUring.Value;
+    }
+
+    /// <summary>The bytes of <see cref="WalFillAheadKey"/> in <paramref name="options"/>, or null when they do not name it.</summary>
+    /// <exception cref="ArgumentException">The value is not a whole number of MiB.</exception>
+    public static long? WalFillAheadBytes(IReadOnlyDictionary<string, string> options)
+    {
+        if (!options.TryGetValue(WalFillAheadKey, out string? text))
+            return null;
+
+        if (!int.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out int mebibytes))
+            throw new ArgumentException($"--extension-option {WalFillAheadKey}={text} is not a whole number of MiB.", nameof(options));
+
+        return (long)mebibytes << 20;
     }
 }

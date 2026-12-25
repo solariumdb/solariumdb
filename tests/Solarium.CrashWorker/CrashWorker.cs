@@ -52,7 +52,8 @@ public static class CrashWorker
                 // of each eight run four compaction threads, seeds 8 to 15 of each sixteen pace their
                 // tables and start their writeback every 16 KB, seeds 16 to 31 of each thirty-two cap
                 // their memtables across families at 24 KB (below), and seeds 32 to 63 of each sixty-four
-                // keep index and filter blocks in a 4 KB cache, pinned at level 0 when the seed is odd.
+                // keep index and filter blocks in a 4 KB cache, pinned at level 0 when the seed is odd. Every
+                // third seed fills its WAL files with zeros ahead of the records (below).
                 Compression = seed % 2 == 0 ? CompressionType.None : CompressionType.Lz4,
                 MaxBytesForLevelBase = seed % 4 >= 2 ? 8 * 1024 : 256L * 1024 * 1024,
                 MaxBytesForLevelMultiplier = seed % 4 >= 2 ? 2 : 10,
@@ -65,6 +66,7 @@ public static class CrashWorker
             RateLimiter = seed % 16 >= 8 ? new RateLimiter(256L * 1024 * 1024) : null,
             BytesPerSync = seed % 16 >= 8 ? 16 * 1024 : 0,
             DbWriteBufferSize = seed % 32 >= 16 ? 24 * 1024 : 0,
+            WalFillAheadBytes = seed % 3 == 0 ? 8 * 1024 : 0,
         };
 
         using StreamWriter output = new(Console.OpenStandardOutput(), new UTF8Encoding(false)) { AutoFlush = true };

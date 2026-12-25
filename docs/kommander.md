@@ -1,6 +1,6 @@
 # Solarium.Kommander
 
-`Solarium.Kommander` is a [Kommander](https://github.com/kahunakv/kommander) write-ahead log on Solarium. `SolariumWAL` implements Kommander's `IWAL`, and you pass it to `RaftManager` in place of `RocksDbWAL`. It targets Kommander 1.16.14 on .NET 10 and .NET 11.
+`Solarium.Kommander` is a [Kommander](https://github.com/kahunakv/kommander) write-ahead log on Solarium. `SolariumWAL` implements Kommander's `IWAL`, and you pass it to `RaftManager` in place of `RocksDbWAL`. It targets Kommander 1.17.2 on .NET 10 and .NET 11.
 
 ```csharp
 using Kommander;
@@ -24,7 +24,7 @@ With `syncWrites: false`, a write survives a process crash but not a power loss.
 
 ## Compatibility with RocksDbWAL
 
-`SolariumWAL` is a port of Kommander's `RocksDbWAL` (release 1.11.3, with the storage-damage contract of 1.13.1, `SerializesSyncedWrites` of 1.15.6, and the checkpoint rule over unresolved rows, `GetTermAndTimeAt` and the HLC floor delete of 1.16.14). The rows and keys are the same bytes.
+`SolariumWAL` is a port of Kommander's `RocksDbWAL` (release 1.11.3, with the storage-damage contract of 1.13.1, `SerializesSyncedWrites` of 1.15.6, the checkpoint rule over unresolved rows, `GetTermAndTimeAt` and the HLC floor delete of 1.16.14, and the checkpoint check of 1.17.1). It was compared with the `RocksDbWAL` of 1.17.2. The rows and keys are the same bytes.
 
 | Part | Layout |
 | --- | --- |
@@ -48,6 +48,7 @@ The files are Solarium's. A `RocksDbWAL` directory does not open as a `SolariumW
 | `ShardMaxWriteBufferNumber` | 3 | The memtables of a shard before writes wait for a flush. At least 2. |
 | `ShardLevel0FileNumCompactionTrigger`, `ShardLevel0SlowdownWritesTrigger`, `ShardLevel0StopWritesTrigger` | 8, 28, 44 | The level 0 triggers. |
 | `MaxTotalWalSizeFlushUnits` | 2 | The WAL size cap, in flush units. Past it, the families that need the oldest WAL file are flushed. 0 selects Solarium's default. |
+| `WalFillAheadBytes` | 8 MiB | The size of the zeros that a thread writes ahead of the WAL's records. The flush of a synced write then does not commit file system metadata (see [durability.md](durability.md#zeros-ahead-of-the-records)). It has an effect only with `syncWrites`. The flush of the sync ledger does not change. The default is a sixteenth of `ShardWriteBufferSizeBytes` and at most 8 MiB, or 0 if that is below 256 KiB. 0 turns the zeros off. |
 | `MaxBackgroundCompactions` | 6 on 16 CPUs | The compactions that can be active at once: the compaction share of `clamp(CPUs / 2, 2, 8)` background jobs, as in `RocksDbWAL`. |
 | `WriteBufferManager` | none | Caps the memtables of the WAL together with those of the host's other Solarium databases. The WAL logs a warning at open if the cap is below two shard memtables. |
 | `BlockCache` | none | Caches the index and filter blocks of all families, pinned at level 0. It does not cache data blocks. A `WriteBufferManager` created with the same cache puts the memtables under its capacity too. |
@@ -60,7 +61,7 @@ All members are safe to call from any thread. Appends hold a shared lock and ove
 
 `SerializesSyncedWrites` is true when `syncWrites` is on, as for `RocksDbWAL`. A synced write that arrives during a flush waits for that flush, and then shares the next one. Kommander's WAL scheduler therefore holds the next synced write until the partitions of the write in progress return. With `syncWrites: false`, the value is false.
 
-A write with commit markers also locks each partition that it commits, in partition order. The lock covers the read of the commit frontier and the write of the new one, which means that the frontier cannot move back. A partition delete takes the same lock. Appends without commit markers do not wait for it.
+A write with commit markers also locks each partition that it commits, in partition order. The lock covers the read of the commit frontier and the write of the new one, which means that the frontier cannot move back. A partition delete takes the same lock. Appends without commit markers do not wait for it. After the write, the batch releases these locks. It then locks one partition at a time to record the rows that it put at or below a frontier.
 
 A committed checkpoint raises the last checkpoint to the highest checkpoint row whose prefix is present and resolved: each id from the last checkpoint up to that row has a row, and the row is committed or rolled back (see [Checkpoints](#checkpoints)). The check runs under the exclusive lock. The commit frontier proves the rows that it passed since the WAL was opened, and the checkpoint rows among them, so the check reads only the other rows of the interval. These are usually the few rows above the frontier.
 
@@ -124,6 +125,7 @@ Both ledgers are files in the database directory.
 - If the ledger is ahead of the replayed database at open, the WAL persists a lost-synced-writes verdict. All partitions carry it (`GetLostSyncedWritesReason`) until Kommander reconciles it from a leader (`MarkLostSyncedWritesReconciled`). Writes continue, since replication repairs a lost tail.
 - A missing, torn or unreadable ledger, or one of another database, is not a loss. The WAL uses the other slot or starts a new ledger.
 - With `syncWrites` off, the ledger is written at open only.
+- The ledger does not see one kind of loss. A flush of the metadata family covers the last attested write, and damage then removes all the records of the WAL file. The rows of the shards are gone, but the watermark is in the flushed table. It is above the log then, and Kommander quarantines the partition.
 
 `.kommander-hard-state` has each partition's last term and vote. A term or vote that is ahead of the database is written back at open, before Kommander reads the hard state. A torn last record is cut. Past 256 KiB, the file is rewritten with one record per partition.
 
@@ -149,7 +151,7 @@ builder.Services.AddOpenTelemetry().WithMetrics(metrics => metrics
 | `raft.wal.block_cache_usage` | gauge, By | The bytes in `SolariumWalOptions.BlockCache`, including other users of the cache. |
 | `raft.wal.block_cache_pinned_usage` | gauge, By | The bytes of that cache that cannot be evicted. |
 | `raft.wal.memtable_memory` | gauge, By | The memtables of all families, including those being flushed. |
-| `raft.wal.alive_log_bytes` | gauge, By | The WAL files in the database directory, which a restart replays. |
+| `raft.wal.alive_log_bytes` | gauge, By | The bytes of log in the WAL files, which a restart replays. The zeros of `WalFillAheadBytes` do not count. While the database is closed after a failure, it is the length of the files. |
 | `raft.wal.engine_reopens_total` | counter | Reopens after a storage failure, tagged `outcome`: `success` or `failed`. |
 | `raft.wal.engine_fail_stops_total` | counter | WALs that fail-stopped on damage, or failed to open on it. |
 | `raft.wal.sync_ledger_flushes_total` | counter | Flushes of the sync ledger. |
@@ -164,7 +166,9 @@ Each open `SolariumWAL` publishes one untagged measurement per gauge until `Disp
 - **Deleted WAL file.** The open throws a corruption exception, since Solarium's manifest lists all live WAL files. `RocksDbWAL` opens on its tables alone and finds the loss through its sync ledger.
 - **Ledger binding at open.** `SolariumWAL` binds its ledger at the sequence of a synced canary write. `RocksDbWAL` uses the latest sequence. With `syncWrites` off, a power loss right after its open reads as lost synced writes.
 - **Fail-stop reason.** After a compaction met damage, `GetFailStopReason` includes the wrapped failures, which name the table and the offset. `RocksDbWAL` gives the status text.
-- **Checkpoint check.** `RocksDbWAL` reads all the rows since the last checkpoint while it holds the exclusive lock. `SolariumWAL` uses the commit frontier, and reads only the rows that the frontier does not prove (see [Concurrency](#concurrency)). Both move the last checkpoint to the same row, and the warning for a withheld checkpoint names the same id, as of Kommander 1.16.14.
+- **Synced writes without a metadata commit.** Since 1.17.2, `RocksDbWAL` writes over its old log files (`RecycledLogFiles`, 4 by default, with `syncWrites` only). `SolariumWAL` does not reuse files. It writes zeros ahead of the records (`WalFillAheadBytes`), also by default and with `syncWrites` only. The zeros start with the first synced write. The reuse starts when RocksDB releases its first log file.
+- **Damage in the newest WAL file.** With reused log files, `RocksDbWAL` stops the replay at the first record that it cannot read, opens, and reports the loss as lost synced writes. `SolariumWAL` refuses the open when a later record or an SSTable proves that the damaged bytes had been flushed. Otherwise it cuts the file there, and the sync ledger reports a synced write that the cut took.
+- **Blank region in the log.** RocksDB's replay can skip a region of zeros without an error, and `RocksDbWAL` finds the gap with `RocksDbReplayWitness`. Solarium's replay never continues after a region that it cannot read, and it checks that the sequence numbers have no gap. If a later record proves that the region had been flushed, the open fails. `SolariumWAL` thus needs no witness.
 - **WAL file after a flush.** A new file starts at the first write after the flush.
 
 ## Tests
@@ -174,8 +178,9 @@ Each open `SolariumWAL` publishes one untagged measurement per gauge until `Disp
 | Tests | What they check |
 | --- | --- |
 | `WalCrashTests` | Crashes at random storage operations of a random Kommander workload. A second WAL that does not crash is the oracle. The reopened WAL must match it after one operation, at or past the last one that had to survive. |
-| `CheckpointPrefixTests` | A checkpoint does not read the committed rows of its prefix, and never certifies an id without a row. A random mix of commits, gaps, truncations, boundaries, compactions and reopens is compared with a check that reads all the rows. |
+| `CheckpointPrefixTests` | A checkpoint does not read the committed rows of its prefix, and never certifies an id without a row. A random mix of commits, gaps, truncations, boundaries, compactions and reopens is compared with a check that reads all the rows. Checkpoints that race appends cover committed rows only, and two batches that share partitions do not deadlock. |
 | `LostSyncedWriteTests` | Cut, deleted and erased files give a verdict, and it is persisted and reconciled. Torn unsynced records and other benign states do not. |
+| `WalDamageTests` | A flipped bit, a cut, zeros or garbage in the WAL files of a crash image. A synced row that is gone is never silent: the open fails, the ledger gives a verdict, or the watermark is above the log. |
 | `SyncLedgerAttestationTests` | A group of sixteen writers costs at most one ledger flush. |
 | `StorageDamageTests` | The flush of a vote, the watermark on all its paths, and the fail-stop. |
 | `StorageVerdictTests` | The verdicts in a `RaftManager`: damaged nodes do not lead, followers are quarantined and repaired, and a damaged leader steps down. |

@@ -82,13 +82,15 @@ A compaction scenario prints its write amplification (flush and compaction bytes
 
 ### `Solarium.Kommander.Benchmarks`
 
-It measures `RocksDbWAL` from Kommander 1.16.14 and `SolariumWAL` on both environments, with their default tuning. Each writer thread has one partition, as in `RaftManager`.
+It measures `RocksDbWAL` from Kommander 1.17.2 and `SolariumWAL` on both environments, with their default tuning. Each writer thread has one partition, as in `RaftManager`.
 
 ```sh
 dotnet run -c Release --project benchmarks/Solarium.Kommander.Benchmarks -- [--cases quick|full] [--only <text>] \
     [--engines rocksdb,solarium,solarium-io_uring] [--repeats 3] [--warmup 2] [--seconds 8] [--settle 2] \
     [--rate <ops/s per writer>] [--dir <path>] [--csv <file>]
 ```
+
+`solarium-unfilled` and `solarium-io_uring-unfilled` are the Solarium engines with `WalFillAheadBytes` set to 0. They are not in the default list, since they differ in the synced cases only.
 
 | Workload | Operations |
 | --- | --- |
@@ -252,6 +254,8 @@ A limiter helps only if its rate is above the store's ingest and leaves the WAL 
 
 Entries per second, the median of three repeats. Synced cases used the drive, and unsynced cases used tmpfs.
 
+Both engines were measured before a change of their defaults that shortens a synced write on ext4. Since Kommander 1.17.2, `RocksDbWAL` writes over its old log files. `SolariumWAL` now writes zeros ahead of the records. The synced cases were not measured again on this drive, and both engines can be faster there than this table shows.
+
 | Case | RocksDB | Solarium | Solarium, io_uring | Solarium / RocksDB |
 | --- | ---: | ---: | ---: | ---: |
 | append, synced, 1 writer, 1 KiB | 953 | 962 | 934 | 1.01 |
@@ -287,6 +291,49 @@ Entries per second, the median of three repeats. Synced cases used the drive, an
 | As fast as possible, about 410,000 and 770,000 entries/s (5 s measured) | 27 µs / 98 µs | 13 ms / 24 ms | 160 ms (3.2%) |
 | 25,000 entries/s per writer (100 MB/s) | 75 µs / 238 µs | 13 ms / 26 ms | 186 ms (0.9%) |
 | 5,000 entries/s per writer (20 MB/s) | 85 µs / 242 µs | 11 ms / 13 ms | 40 ms (0.2%) |
+
+### Zeros ahead of the WAL's records
+
+`SolariumWAL` has 8 MiB of `WalFillAheadBytes` by default. These are the three tests behind that default.
+
+In the first two tests, each round wrote one synced 5,400-byte entry to each of three `SolariumWAL` instances at the same time, and waited for all three. The times are for one round.
+
+**An NVMe drive with ext4, 2026-12-22.** This test ran before the option existed. A wrapper of the storage environment wrote the zeros. It has six runs of 20 s for each row, in alternating order, and the runs of a row agreed within 2%. The p99.9 was not recorded, and the built-in option was not measured on this drive.
+
+| Zeros ahead | Rounds/s | Mean | p99 |
+| --- | ---: | ---: | ---: |
+| 0 | 406 | 1.75 ms | 2.8 ms |
+| 8 MiB | 560 | 1.11 ms | 2.0 ms |
+
+**ext4 on a virtual disk, 2026-12-24.** This test compares sizes of the built-in option in a Docker virtual machine on a Mac (4 CPUs, Linux 7.0). Other programs used the machine, and the repeats differed up to seven times. Use the numbers only to compare the rows of one table. The values are medians of the repeats.
+
+| Zeros ahead, 4 repeats of 8 s | Rounds/s | Mean | p50 | p99 | p99.9 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 0 | 155 | 8.59 ms | 5.48 ms | 19.7 ms | 84 ms |
+| 8 MiB | 1,137 | 0.88 ms | 0.24 ms | 1.7 ms | 234 ms |
+
+| Zeros ahead, 5 repeats of 8 s | Rounds/s | Mean | p50 | p99 | p99.9 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 512 KiB | 2,970 | 0.34 ms | 0.20 ms | 1.68 ms | 7.0 ms |
+| 2 MiB | 3,104 | 0.32 ms | 0.20 ms | 1.20 ms | 9.8 ms |
+| 8 MiB | 2,664 | 0.38 ms | 0.19 ms | 0.65 ms | 21.2 ms |
+| 32 MiB | 2,626 | 0.38 ms | 0.19 ms | 0.56 ms | 5.1 ms |
+
+- **The zeros helped** in each of the four repeats: the slowest run with zeros made 2.5 times the rounds of the fastest run without them.
+- **The p99.9 was higher with zeros** in the first table. The longest round of a run took 0.2 to 3.7 s with zeros, and 0.08 to 10.7 s without them. The cause is not known. If the tail matters to you, measure it on your own drive with the option on and off.
+- **The size** changed the rate by less than the repeats differed. The p99 was lower with 8 MiB or more.
+- **More flushes** of the zeros, one per 256 KiB, 1 MiB or 2 MiB in place of one per filling, gave no clear difference.
+
+**APFS on the Mac itself, 2026-12-24.** These are cases of `Solarium.Kommander.Benchmarks` with 1 KiB entries, in entries per second: the medians of four repeats of 6 s, on 8 CPUs that other programs used too.
+
+| Case | No zeros | 8 MiB | Ratio | p99.9, no zeros / 8 MiB |
+| --- | ---: | ---: | ---: | --- |
+| append, synced, 1 writer | 195 | 193 | 0.99 | 13.6 / 12.6 ms |
+| append, synced, 16 writers | 1,000 | 1,076 | 1.08 | 44.8 / 45.4 ms |
+| batch of 64, synced, 1 writer | 11,125 | 11,346 | 1.02 | 15.3 / 15.8 ms |
+| batch of 64, synced, 16 writers | 12,505 | 19,903 | 1.59 | 129 / 156 ms |
+
+With 16 writers, each of the four repeats was faster with zeros. The two cases with one writer show no difference above the noise. APFS allocates blocks for each write, so the zeros save less there than on ext4. The cause of the gain in the last row was not examined.
 
 ### Kahuna's persistence backend
 
